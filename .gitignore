@@ -1,0 +1,26 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & release binaries (upload release/* to GitHub Releases instead of git)
+build/
+dist/
+release/
+*.egg-info/
+
+# Local runtime state & logs
+*.log
+rpc_config.json
+versioned_icon_cache.json
+portable.flag
+
+# IDE
+.vscode/
+.idea/
