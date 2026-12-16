@@ -33,8 +33,9 @@ import win32process
 import winerror
 from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as MediaManager
 
-from smartrpc import APP_NAME, MUTEX_NAME, VERSION
+from smartrpc import APP_NAME, LEGACY_MUTEX_NAME, MUTEX_NAME, VERSION
 from smartrpc.config import AppConfig
+from smartrpc.habitly_bridge import HabitlyTelemetryBridge
 
 logger = logging.getLogger(APP_NAME)
 
@@ -196,6 +197,40 @@ URL_BAR_NAMES = (
 )
 
 
+def terminate_older_smartrpc_processes(only_different_exe: bool = True) -> int:
+    """Gracefully stop older SmartRPC processes so Discord IPC & install files are released."""
+    terminated = 0
+    my_pid = os.getpid()
+    my_exe = os.path.normcase(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else ""
+    procs = []
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            pid = proc.info.get("pid")
+            name = (proc.info.get("name") or "").lower()
+            exe_path = proc.info.get("exe") or ""
+            if not pid or pid == my_pid:
+                continue
+            if not name.startswith("smartrpc"):
+                continue
+            if only_different_exe and my_exe and exe_path:
+                if os.path.normcase(os.path.abspath(exe_path)) == my_exe:
+                    continue
+            proc.terminate()
+            procs.append(proc)
+            terminated += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+
+    if procs:
+        _, alive = psutil.wait_procs(procs, timeout=3.0)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                pass
+    return terminated
+
+
 class SingleInstanceMutex:
     """Windows named mutex guard to prevent duplicate RPC instances."""
 
@@ -205,8 +240,22 @@ class SingleInstanceMutex:
 
     def acquire(self) -> bool:
         try:
+            # If an older v1.0.x instance holds the legacy mutex, terminate it first
+            legacy = win32event.CreateMutex(None, False, LEGACY_MUTEX_NAME)
+            legacy_exists = win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS
+            if legacy:
+                win32api.CloseHandle(legacy)
+            if legacy_exists:
+                terminate_older_smartrpc_processes(only_different_exe=False)
+
             self.handle = win32event.CreateMutex(None, False, self.name)
             if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+                # If a different SmartRPC binary holds the mutex, replace it so the newer build takes over
+                if terminate_older_smartrpc_processes(only_different_exe=True) > 0:
+                    self.release()
+                    self.handle = win32event.CreateMutex(None, False, self.name)
+                    if win32api.GetLastError() != winerror.ERROR_ALREADY_EXISTS:
+                        return True
                 self.release()
                 return False
             return True
@@ -1788,6 +1837,9 @@ class ActivityDetector:
         start_ts = self.get_sticky_start(effective_data["session_key"])
         meta = {
             "exe": effective_exe if web_exe else (exe or ""),
+            "raw_exe": exe or "",
+            "web_exe": web_exe,
+            "is_game_fg": is_game_fg,
             "title": title or "",
             "blocked": blocked_info,
             "ignored_exe": effective_exe if is_user_ignored else None,
@@ -1809,6 +1861,8 @@ class PresenceManager:
         on_state: Callable[[dict], None] | None = None,
         on_blocked: Callable[[dict], None] | None = None,
         on_app_seen: Callable[[str, str, str], None] | None = None,
+        on_habitly_sync_changed: Callable[[bool], None] | None = None,
+        habitly_bridge: HabitlyTelemetryBridge | None = None,
     ):
         self.config = config
         self.dry_run = dry_run
@@ -1816,10 +1870,17 @@ class PresenceManager:
         self.on_state = on_state
         self.on_blocked = on_blocked
         self.on_app_seen = on_app_seen
+        self.on_habitly_sync_changed = on_habitly_sync_changed
 
         self.http_pool = HttpPool()
         self.icons = IconResolver(config.icon_cache_file, self.http_pool)
         self.detector = ActivityDetector(config, self.icons, self.http_pool)
+        self.habitly_bridge = habitly_bridge or HabitlyTelemetryBridge(
+            uid=config.habitly_uid,
+            service_account_path=config.habitly_service_account_path,
+            flush_interval=config.habitly_flush_interval,
+            sync_poll_interval=config.habitly_sync_poll_interval,
+        )
         self.bridge = (
             VesktopVencordBridge(config.client_ids, self.http_pool, port=config.vencord_port)
             if config.enable_vencord
@@ -1833,7 +1894,8 @@ class PresenceManager:
         self.next_ipc_attempt = 0.0
         self.stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
-        self._was_enabled = config.enabled
+        self._was_enabled = config.discord_rpc_enabled
+        self._was_habitly_enabled = config.habitly_telemetry_enabled
         self._last_blocked_notify: tuple[str, float] = ("", 0.0)
         self._seen_exes_session: dict[str, str] = {}
 
@@ -1848,7 +1910,45 @@ class PresenceManager:
     def trigger_refresh(self) -> None:
         """Wake loop immediately after a GUI setting change."""
         self.last_payload = None
+        self.habitly_bridge.reconfigure(
+            uid=self.config.habitly_uid,
+            service_account_path=self.config.habitly_service_account_path,
+            flush_interval=self.config.habitly_flush_interval,
+            sync_poll_interval=self.config.habitly_sync_poll_interval,
+        )
+        if not self.config.sync_remote_setting:
+            self.habitly_bridge.stop_sync_listener()
+        elif self.habitly_bridge.is_configured and self.habitly_bridge._on_remote_sync_change is None:
+            self._start_remote_sync_listener()
+        if (
+            self.config.habitly_telemetry_enabled
+            and self.habitly_bridge.is_configured
+            and not self.habitly_bridge._connected
+        ):
+            threading.Thread(
+                target=self.habitly_bridge.send_heartbeat,
+                daemon=True,
+                name="HabitlyHeartbeat",
+            ).start()
         self._wake_event.set()
+
+    def push_habitly_sync_state(self, enabled: bool) -> None:
+        """Sync local Habitly telemetry toggle change to Firestore asynchronously."""
+        if self.config.sync_remote_setting and self.habitly_bridge.is_configured:
+            threading.Thread(
+                target=self.habitly_bridge.push_sync_enabled,
+                args=(bool(enabled),),
+                daemon=True,
+                name="HabitlyPushSync",
+            ).start()
+
+    def flush_habitly_now(self) -> None:
+        """Flush buffered Habitly telemetry immediately in background."""
+        threading.Thread(
+            target=self.habitly_bridge.flush,
+            daemon=True,
+            name="HabitlyManualFlush",
+        ).start()
 
     def _log_activity(self, effective_data: dict) -> None:
         verb = self.VERB_MAP.get(effective_data["rpc_type"], "Playing")
@@ -1861,8 +1961,8 @@ class PresenceManager:
         )
 
     def _transport_status(self) -> tuple[str, str]:
-        if not self.config.enabled:
-            return "paused", "RPC Paused by user"
+        if not self.config.discord_rpc_enabled:
+            return "paused", "Discord RPC Off (Detector active)"
         if self.dry_run:
             return "dry_run", "Dry-Run Mode"
         if self.bridge and self.bridge.is_connected:
@@ -1878,7 +1978,11 @@ class PresenceManager:
         try:
             self.on_state(
                 {
-                    "enabled": self.config.enabled,
+                    "enabled": self.config.discord_rpc_enabled,
+                    "discord_rpc_enabled": self.config.discord_rpc_enabled,
+                    "habitly_telemetry_enabled": self.config.habitly_telemetry_enabled,
+                    "sync_remote_setting": self.config.sync_remote_setting,
+                    "habitly_status": self.habitly_bridge.get_status(),
                     "sensitive_mode": self.config.sensitive_mode,
                     "transport": transport,
                     "transport_detail": detail,
@@ -1991,36 +2095,90 @@ class PresenceManager:
                 self.ipc.close()
                 self.last_payload = None
 
+    def _start_remote_sync_listener(self) -> None:
+        def _on_remote_change(new_val: bool) -> None:
+            if not self.config.sync_remote_setting or new_val == self.config.habitly_telemetry_enabled:
+                return
+            self.config.habitly_telemetry_enabled = new_val
+            self.config.save()
+            logger.info("Remote Habitly rpcSyncEnabled changed -> %s", new_val)
+            if self.on_habitly_sync_changed:
+                self.on_habitly_sync_changed(new_val)
+            self._wake_event.set()
+
+        self.habitly_bridge.start_sync_listener(_on_remote_change)
+
+    async def _sync_habitly_startup(self) -> None:
+        if not self.habitly_bridge.is_configured:
+            return
+        if self.config.habitly_telemetry_enabled:
+            await self.habitly_bridge.send_heartbeat_async()
+        if not self.config.sync_remote_setting:
+            return
+        remote_val = await asyncio.to_thread(self.habitly_bridge.fetch_remote_sync_enabled)
+        if isinstance(remote_val, bool):
+            self.habitly_bridge._last_remote_sync = remote_val
+            if remote_val != self.config.habitly_telemetry_enabled:
+                self.config.habitly_telemetry_enabled = remote_val
+                self._was_habitly_enabled = remote_val
+                self.config.save()
+                logger.info("Synced habitly_telemetry_enabled=%s from Firestore.", remote_val)
+                if self.on_habitly_sync_changed:
+                    self.on_habitly_sync_changed(remote_val)
+
+        self._start_remote_sync_listener()
+
     async def run(self) -> None:
         try:
             await self._initial_connect()
+            await self._sync_habitly_startup()
+            last_tick_mono = time.monotonic()
 
             while not self.stop_event.is_set():
                 self._wake_event.clear()
+                now_tick = time.monotonic()
+                dt_sec = min(
+                    max(now_tick - last_tick_mono, 0.0),
+                    max(self.config.poll_interval * 3.0, 10.0),
+                )
+                last_tick_mono = now_tick
                 try:
-                    if not self.config.enabled:
+                    # Keep the active window/process detector loop running even if Discord RPC is disabled
+                    effective_data, start_ts, meta = await self.detector.detect()
+                    exe = meta.get("exe", "")
+                    title = meta.get("title", "")
+
+                    if exe and not meta.get("is_shell") and not meta.get("blocked"):
+                        if self._seen_exes_session.get(exe) != title:
+                            self._seen_exes_session[exe] = title
+                            icon_url = await self.icons.get_icon(exe)
+                            if self.on_app_seen:
+                                self.on_app_seen(exe, title, icon_url)
+
+                    # Habitly telemetry accumulation & 5-min flush (independent of Discord RPC)
+                    if self.config.habitly_telemetry_enabled:
+                        self._was_habitly_enabled = True
+                        self.habitly_bridge.record_activity(meta, effective_data, dt_sec)
+                        if self.habitly_bridge.should_flush():
+                            await self.habitly_bridge.flush_async()
+                    else:
+                        if self._was_habitly_enabled:
+                            self._was_habitly_enabled = False
+                            await self.habitly_bridge.flush_async()
+
+                    # Discord Rich Presence transport (independent of Habitly telemetry)
+                    if not self.config.discord_rpc_enabled:
                         if self._was_enabled:
-                            logger.info("RPC paused; clearing Discord activity.")
+                            logger.info("Show Activity on Discord turned off; clearing Discord activity.")
                             await self._clear_transports()
                             self.last_payload = None
                             self._was_enabled = False
-                        exe, title, _ = await asyncio.to_thread(self.detector.get_active_window)
-                        self._emit_state(None, int(time.time()), {"exe": exe or "", "title": title or ""})
+                        self._emit_state(None, start_ts, meta)
                     else:
                         if not self._was_enabled:
-                            logger.info("RPC resumed.")
+                            logger.info("Show Activity on Discord resumed.")
                             self._was_enabled = True
                             self.last_payload = None
-
-                        effective_data, start_ts, meta = await self.detector.detect()
-                        exe = meta.get("exe", "")
-                        title = meta.get("title", "")
-                        if exe and not meta.get("is_shell") and not meta.get("blocked"):
-                            if self._seen_exes_session.get(exe) != title:
-                                self._seen_exes_session[exe] = title
-                                icon_url = await self.icons.get_icon(exe)
-                                if self.on_app_seen:
-                                    self.on_app_seen(exe, title, icon_url)
 
                         blocked = meta.get("blocked")
                         if blocked:
@@ -2081,6 +2239,11 @@ class PresenceManager:
             await self.shutdown()
 
     async def shutdown(self) -> None:
+        self.habitly_bridge.stop_sync_listener()
+        try:
+            await self.habitly_bridge.flush_async()
+        except Exception as exc:
+            logger.warning("Error flushing Habitly telemetry on exit: %s", exc)
         if not self.dry_run:
             if self.bridge:
                 try:

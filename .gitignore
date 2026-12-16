@@ -15,9 +15,10 @@ dist/
 release/
 *.egg-info/
 
-# Local runtime state & logs
+# Local runtime state, credentials & logs
 *.log
 rpc_config.json
+habitly-service-account.json
 versioned_icon_cache.json
 portable.flag
 

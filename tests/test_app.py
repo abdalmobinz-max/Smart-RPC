@@ -16,6 +16,8 @@ class TestSmartRPCCoreAndUI(unittest.TestCase):
             cfg_path = os.path.join(tmp, "rpc_config.json")
             cfg = AppConfig.load(cfg_path)
             self.assertTrue(cfg.enabled)
+            self.assertTrue(cfg.discord_rpc_enabled)
+            self.assertTrue(cfg.habitly_telemetry_enabled)
             self.assertTrue(cfg.start_with_windows)
             self.assertTrue(cfg.sensitive_mode)
             self.assertIn("nsfw", cfg.blacklist_keywords)
@@ -100,6 +102,12 @@ class TestSmartRPCCoreAndUI(unittest.TestCase):
                     self.assertTrue(win._dash_sens_toggle.isChecked())
                     self.assertTrue(win._dash_startup_toggle.isChecked())
                     self.assertTrue(win._dash_rpc_toggle.isChecked())
+                    self.assertTrue(win._dash_habitly_toggle.isChecked())
+
+                    win._dash_rpc_toggle.setChecked(False)
+                    self.assertFalse(cfg.discord_rpc_enabled)
+                    self.assertTrue(cfg.habitly_telemetry_enabled)
+                    win._dash_rpc_toggle.setChecked(True)
 
                     event = {
                         "id": "abc12345",
@@ -158,6 +166,7 @@ class TestSmartRPCCoreAndUI(unittest.TestCase):
                 try:
                     with (
                         patch.object(icons, "get_icon", return_value="https://cdn.example/icon.png"),
+                        patch.object(det, "get_gsmtc_media", return_value=(None, None)),
                         patch.object(det, "is_any_native_game_running", return_value=False),
                     ):
                         cases = [

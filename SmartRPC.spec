@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for SmartRPC Windows Desktop Application."""
+"""PyInstaller spec for SmartRPC v1.2.0 Standalone Windows Executable."""
 
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -12,6 +12,17 @@ hiddenimports = [
     "winsdk.windows.media.control",
     "winsdk.windows.foundation",
     "uiautomation",
+    "smartrpc",
+    "smartrpc.config",
+    "smartrpc.core",
+    "smartrpc.habitly_bridge",
+    "smartrpc.logging_setup",
+    "smartrpc.paths",
+    "smartrpc.startup",
+    "smartrpc.ui",
+    "smartrpc.ui.main_window",
+    "smartrpc.ui.theme",
+    "smartrpc.ui.worker",
 ]
 hiddenimports += collect_submodules("winsdk")
 
@@ -77,9 +88,10 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
+    a.binaries,
+    a.datas,
     [],
-    exclude_binaries=True,
-    name="SmartRPC",
+    name="SmartRPC-v1.2.0",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -91,14 +103,4 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon="smartrpc/assets/smartrpc.ico",
-)
-
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name="SmartRPC",
 )

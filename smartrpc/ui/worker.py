@@ -17,6 +17,7 @@ class EngineWorker(QThread):
     state_updated = Signal(dict)
     task_blocked = Signal(dict)
     app_seen = Signal(str, str, str)
+    habitly_sync_changed = Signal(bool)
 
     def __init__(self, config: AppConfig, dry_run: bool = False):
         super().__init__()
@@ -36,6 +37,7 @@ class EngineWorker(QThread):
             on_state=self.state_updated.emit,
             on_blocked=self.task_blocked.emit,
             on_app_seen=self.app_seen.emit,
+            on_habitly_sync_changed=self.habitly_sync_changed.emit,
         )
         self._ready.set()
         try:
@@ -47,6 +49,20 @@ class EngineWorker(QThread):
         if self._ready.is_set() and self._loop and self.manager and not self._loop.is_closed():
             try:
                 self._loop.call_soon_threadsafe(self.manager.trigger_refresh)
+            except RuntimeError:
+                pass
+
+    def push_habitly_sync(self, enabled: bool) -> None:
+        if self._ready.is_set() and self._loop and self.manager and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self.manager.push_habitly_sync_state, bool(enabled))
+            except RuntimeError:
+                pass
+
+    def flush_habitly(self) -> None:
+        if self._ready.is_set() and self._loop and self.manager and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self.manager.flush_habitly_now)
             except RuntimeError:
                 pass
 

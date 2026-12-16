@@ -18,9 +18,11 @@ RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WAKE_EVENT_NAME = "Local\\SmartRPC_ProjectLuna_v2_WakeEvent"
 
 
-def get_launch_command(minimized: bool = True) -> str:
+def get_launch_command(minimized: bool = True, target_override: str | None = None) -> str:
     """Build the command string stored in the Windows Run registry key."""
     flag = " --minimized" if minimized else ""
+    if target_override:
+        return f'"{os.path.abspath(target_override)}"{flag}'
     if is_frozen():
         return f'"{os.path.abspath(sys.executable)}"{flag}'
 
@@ -45,14 +47,18 @@ def is_startup_enabled() -> bool:
         return False
 
 
-def set_startup_enabled(enabled: bool, minimized: bool = True) -> tuple[bool, str]:
+def set_startup_enabled(
+    enabled: bool,
+    minimized: bool = True,
+    target_override: str | None = None,
+) -> tuple[bool, str]:
     """Enable or disable automatic startup via HKCU Run registry key."""
     try:
         with winreg.CreateKeyEx(
             winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
         ) as key:
             if enabled:
-                cmd = get_launch_command(minimized=minimized)
+                cmd = get_launch_command(minimized=minimized, target_override=target_override)
                 winreg.SetValueEx(key, STARTUP_REG_NAME, 0, winreg.REG_SZ, cmd)
                 return True, f"Enabled startup: {cmd}"
             try:
@@ -64,7 +70,11 @@ def set_startup_enabled(enabled: bool, minimized: bool = True) -> tuple[bool, st
         return False, f"Registry error: {exc}"
 
 
-def create_windows_shortcuts(desktop: bool = True, start_menu: bool = True) -> tuple[bool, str]:
+def create_windows_shortcuts(
+    desktop: bool = True,
+    start_menu: bool = True,
+    target_override: str | None = None,
+) -> tuple[bool, str]:
     """Create Start Menu and/or Desktop .lnk shortcuts for SmartRPC."""
     try:
         import win32com.client  # type: ignore
@@ -73,7 +83,11 @@ def create_windows_shortcuts(desktop: bool = True, start_menu: bool = True) -> t
 
     shell = win32com.client.Dispatch("WScript.Shell")
     ico_path = get_asset_path("smartrpc.ico")
-    if is_frozen():
+    if target_override:
+        target = os.path.abspath(target_override)
+        args = ""
+        workdir = os.path.dirname(target)
+    elif is_frozen():
         target = os.path.abspath(sys.executable)
         args = ""
         workdir = os.path.dirname(target)

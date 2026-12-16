@@ -39,7 +39,13 @@ def get_app_data_dir() -> str:
     else:
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
         data_dir = os.path.join(base, APP_NAME)
-    os.makedirs(data_dir, exist_ok=True)
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except OSError:
+        import tempfile
+
+        data_dir = os.path.join(tempfile.gettempdir(), APP_NAME)
+        os.makedirs(data_dir, exist_ok=True)
     return data_dir
 
 

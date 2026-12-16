@@ -1,0 +1,18 @@
+{
+  "discord_rpc_enabled": true,
+  "habitly_telemetry_enabled": true,
+  "sync_remote_setting": true,
+  "habitly_uid": "YOUR_HABITLY_FIREBASE_UID",
+  "habitly_service_account_path": "habitly-service-account.json",
+  "habitly_flush_interval": 30.0,
+  "habitly_sync_poll_interval": 30.0,
+  "start_with_windows": true,
+  "start_minimized": true,
+  "minimize_to_tray": true,
+  "sensitive_mode": true,
+  "show_blocked_notifications": true,
+  "enable_vencord": true,
+  "vencord_port": 9222,
+  "poll_interval": 1.5,
+  "heartbeat_interval": 30.0
+}

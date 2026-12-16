@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
 from smartrpc import APP_DISPLAY_NAME, APP_NAME, VERSION
 from smartrpc.config import AppConfig, DEFAULT_BLACKLIST_KEYWORDS
 from smartrpc.core import EXE_ICON_SLUGS, PresenceManager, run_self_test
+from smartrpc.habitly_bridge import HabitlyTelemetryBridge
 from smartrpc.paths import get_app_data_dir, get_asset_path
 from smartrpc.startup import create_windows_shortcuts, set_startup_enabled
 from smartrpc.ui.theme import DARK_QSS, ToggleSwitch
@@ -108,6 +111,7 @@ class MainWindow(QMainWindow):
         self.worker.state_updated.connect(self._on_state_updated)
         self.worker.task_blocked.connect(self._on_task_blocked)
         self.worker.app_seen.connect(self._on_app_seen)
+        self.worker.habitly_sync_changed.connect(self._on_remote_habitly_sync_changed)
         self.worker.start()
 
         self.show_watcher = ShowWindowWatcher()
@@ -121,6 +125,7 @@ class MainWindow(QMainWindow):
         self._refresh_apps_list()
         self._refresh_privacy_lists()
         self._sync_controls_from_config()
+        self._refresh_habitly_setup_prompt()
 
         if start_minimized:
             QTimer.singleShot(0, self.hide)
@@ -191,14 +196,24 @@ class MainWindow(QMainWindow):
         sb_st_layout.addWidget(self._sb_pill)
 
         sb_toggle_row = QHBoxLayout()
-        sb_toggle_lbl = QLabel("Rich Presence")
-        sb_toggle_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5;")
+        sb_toggle_lbl = QLabel("Show Activity on Discord")
+        sb_toggle_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5; font-size: 12px;")
         self._sb_rpc_toggle = ToggleSwitch()
         self._sb_rpc_toggle.toggled.connect(self._on_toggle_rpc)
         sb_toggle_row.addWidget(sb_toggle_lbl)
         sb_toggle_row.addStretch()
         sb_toggle_row.addWidget(self._sb_rpc_toggle)
         sb_st_layout.addLayout(sb_toggle_row)
+
+        sb_hab_row = QHBoxLayout()
+        sb_hab_lbl = QLabel("Sync Telemetry to Habitly")
+        sb_hab_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5; font-size: 12px;")
+        self._sb_habitly_toggle = ToggleSwitch(active_color="#23a55a")
+        self._sb_habitly_toggle.toggled.connect(self._on_toggle_habitly)
+        sb_hab_row.addWidget(sb_hab_lbl)
+        sb_hab_row.addStretch()
+        sb_hab_row.addWidget(self._sb_habitly_toggle)
+        sb_st_layout.addLayout(sb_hab_row)
 
         sb_layout.addWidget(sb_status)
         main_layout.addWidget(sidebar)
@@ -275,19 +290,32 @@ class MainWindow(QMainWindow):
         header.setObjectName("SectionTitle")
         layout.addWidget(header)
 
-        # Quick Controls Card
+        # Quick Controls Card (2x2 Grid so all toggle labels render cleanly without clipping)
         controls_card = QFrame()
         controls_card.setObjectName("Card")
-        cc_layout = QHBoxLayout(controls_card)
+        cc_layout = QGridLayout(controls_card)
         cc_layout.setContentsMargins(16, 14, 16, 14)
-        cc_layout.setSpacing(20)
+        cc_layout.setHorizontalSpacing(24)
+        cc_layout.setVerticalSpacing(12)
 
         self._dash_rpc_toggle = ToggleSwitch()
         self._dash_rpc_toggle.toggled.connect(self._on_toggle_rpc)
         cc_layout.addLayout(
             self._make_toggle_block(
-                "Rich Presence", "Broadcast active app to Discord", self._dash_rpc_toggle
-            )
+                "Show Activity on Discord", "Broadcast SET_ACTIVITY to Discord", self._dash_rpc_toggle
+            ),
+            0,
+            0,
+        )
+
+        self._dash_habitly_toggle = ToggleSwitch(active_color="#23a55a")
+        self._dash_habitly_toggle.toggled.connect(self._on_toggle_habitly)
+        cc_layout.addLayout(
+            self._make_toggle_block(
+                "Sync Telemetry to Habitly", "Log desktop & gaming time privately", self._dash_habitly_toggle
+            ),
+            0,
+            1,
         )
 
         self._dash_sens_toggle = ToggleSwitch(active_color="#5865f2")
@@ -295,7 +323,9 @@ class MainWindow(QMainWindow):
         cc_layout.addLayout(
             self._make_toggle_block(
                 "Sensitive Mode", "Block explicit/private tasks", self._dash_sens_toggle
-            )
+            ),
+            1,
+            0,
         )
 
         self._dash_startup_toggle = ToggleSwitch(active_color="#5865f2")
@@ -303,7 +333,9 @@ class MainWindow(QMainWindow):
         cc_layout.addLayout(
             self._make_toggle_block(
                 "Start with Windows", "Auto-launch minimized on sign-in", self._dash_startup_toggle
-            )
+            ),
+            1,
+            1,
         )
         layout.addWidget(controls_card)
 
@@ -391,8 +423,18 @@ class MainWindow(QMainWindow):
         self._fg_lbl.setStyleSheet("color: #dbdee1;")
         self._stats_lbl = QLabel("Transport: — • Updates: 0 • Uptime: 0s")
         self._stats_lbl.setObjectName("MutedText")
+        self._habitly_telemetry_lbl = QLabel("Habitly Telemetry: Checking configuration…")
+        self._habitly_telemetry_lbl.setObjectName("MutedText")
+        self._habitly_telemetry_lbl.setWordWrap(True)
+        self._habitly_setup_btn = QPushButton("Setup Habitly UID & Service Account JSON →")
+        self._habitly_setup_btn.setObjectName("PrimaryBtn")
+        self._habitly_setup_btn.setCursor(Qt.PointingHandCursor)
+        self._habitly_setup_btn.setVisible(False)
+        self._habitly_setup_btn.clicked.connect(self._open_habitly_setup_tab)
         ic_layout.addWidget(self._fg_lbl)
         ic_layout.addWidget(self._stats_lbl)
+        ic_layout.addWidget(self._habitly_telemetry_lbl)
+        ic_layout.addWidget(self._habitly_setup_btn, alignment=Qt.AlignLeft)
         layout.addWidget(info_card)
 
         layout.addStretch()
@@ -400,12 +442,14 @@ class MainWindow(QMainWindow):
 
     def _make_toggle_block(self, title: str, subtitle: str, toggle: ToggleSwitch) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(10)
+        row.setSpacing(12)
         col = QVBoxLayout()
-        col.setSpacing(1)
+        col.setSpacing(2)
         t = QLabel(title)
+        t.setWordWrap(True)
         t.setStyleSheet("color: #ffffff; font-weight: 700; font-size: 13px;")
         s = QLabel(subtitle)
+        s.setWordWrap(True)
         s.setObjectName("MutedText")
         col.addWidget(t)
         col.addWidget(s)
@@ -737,6 +781,72 @@ class MainWindow(QMainWindow):
         br_layout.addLayout(save_row)
         b_layout.addWidget(br_card)
 
+        # Habitly Firestore Telemetry Bridge Card
+        hab_card = QFrame()
+        hab_card.setObjectName("Card")
+        hab_layout = QVBoxLayout(hab_card)
+        hab_layout.setContentsMargins(16, 14, 16, 14)
+        hab_layout.setSpacing(10)
+        hab_title = QLabel("Habitly Pro Firestore Telemetry Bridge")
+        hab_title.setObjectName("CardTitle")
+        hab_layout.addWidget(hab_title)
+
+        self._set_habitly_toggle = ToggleSwitch(active_color="#23a55a")
+        self._set_habitly_toggle.toggled.connect(self._on_toggle_habitly)
+        hab_layout.addLayout(
+            self._make_toggle_block(
+                "Sync Telemetry to Habitly",
+                "Buffer gaming & focus minutes locally and flush to Firestore every 5 minutes",
+                self._set_habitly_toggle,
+            )
+        )
+
+        self._set_remote_sync_toggle = ToggleSwitch(active_color="#5865f2")
+        self._set_remote_sync_toggle.toggled.connect(self._on_toggle_remote_sync)
+        hab_layout.addLayout(
+            self._make_toggle_block(
+                "Two-Way Remote Toggle Sync",
+                "Mirror users/{uid}.settings.rpcSyncEnabled from Habitly Pro in Firestore",
+                self._set_remote_sync_toggle,
+            )
+        )
+
+        uid_row = QHBoxLayout()
+        uid_row.addWidget(QLabel("Habitly User UID:"))
+        self._habitly_uid_edit = QLineEdit()
+        self._habitly_uid_edit.setPlaceholderText("Paste your Firebase UID from Habitly Settings")
+        uid_row.addWidget(self._habitly_uid_edit, stretch=1)
+        hab_layout.addLayout(uid_row)
+
+        sa_row = QHBoxLayout()
+        sa_row.addWidget(QLabel("Service Account JSON:"))
+        self._habitly_sa_edit = QLineEdit()
+        self._habitly_sa_edit.setPlaceholderText("habitly-service-account.json")
+        browse_sa_btn = QPushButton("Browse...")
+        browse_sa_btn.clicked.connect(self._on_browse_service_account)
+        sa_row.addWidget(self._habitly_sa_edit, stretch=1)
+        sa_row.addWidget(browse_sa_btn)
+        hab_layout.addLayout(sa_row)
+
+        hab_btn_row = QHBoxLayout()
+        hab_btn_row.addWidget(QLabel("Flush Interval:"))
+        self._spin_habitly_flush = QDoubleSpinBox()
+        self._spin_habitly_flush.setRange(15.0, 1800.0)
+        self._spin_habitly_flush.setSingleStep(30.0)
+        self._spin_habitly_flush.setSuffix(" s")
+        hab_btn_row.addWidget(self._spin_habitly_flush)
+
+        save_hab_btn = QPushButton("Save Habitly Settings")
+        save_hab_btn.setObjectName("PrimaryBtn")
+        save_hab_btn.clicked.connect(self._on_save_habitly_settings)
+        flush_now_btn = QPushButton("Flush Telemetry Now")
+        flush_now_btn.clicked.connect(self._on_flush_habitly_now)
+        hab_btn_row.addWidget(save_hab_btn)
+        hab_btn_row.addWidget(flush_now_btn)
+        hab_btn_row.addStretch()
+        hab_layout.addLayout(hab_btn_row)
+        b_layout.addWidget(hab_card)
+
         b_layout.addStretch()
         scroll.setWidget(body)
         layout.addWidget(scroll, stretch=1)
@@ -789,10 +899,20 @@ class MainWindow(QMainWindow):
         menu.addAction(self._tray_status_act)
         menu.addSeparator()
 
-        self._tray_rpc_act = QAction("Rich Presence Enabled", self)
+        self._tray_rpc_act = QAction("Show Activity on Discord", self)
         self._tray_rpc_act.setCheckable(True)
         self._tray_rpc_act.toggled.connect(self._on_toggle_rpc)
         menu.addAction(self._tray_rpc_act)
+
+        self._tray_habitly_act = QAction("Sync Telemetry to Habitly", self)
+        self._tray_habitly_act.setCheckable(True)
+        self._tray_habitly_act.toggled.connect(self._on_toggle_habitly)
+        menu.addAction(self._tray_habitly_act)
+
+        self._tray_remote_sync_act = QAction("Two-Way Remote Toggle Sync", self)
+        self._tray_remote_sync_act.setCheckable(True)
+        self._tray_remote_sync_act.toggled.connect(self._on_toggle_remote_sync)
+        menu.addAction(self._tray_remote_sync_act)
 
         self._tray_sens_act = QAction("Sensitive Mode", self)
         self._tray_sens_act.setCheckable(True)
@@ -856,9 +976,15 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ Config & Toggle Handlers
     def _sync_controls_from_config(self) -> None:
         widgets_vals = [
-            (self._sb_rpc_toggle, self.config.enabled),
-            (self._dash_rpc_toggle, self.config.enabled),
-            (self._tray_rpc_act, self.config.enabled),
+            (self._sb_rpc_toggle, self.config.discord_rpc_enabled),
+            (self._dash_rpc_toggle, self.config.discord_rpc_enabled),
+            (self._tray_rpc_act, self.config.discord_rpc_enabled),
+            (self._sb_habitly_toggle, self.config.habitly_telemetry_enabled),
+            (self._dash_habitly_toggle, self.config.habitly_telemetry_enabled),
+            (self._set_habitly_toggle, self.config.habitly_telemetry_enabled),
+            (self._tray_habitly_act, self.config.habitly_telemetry_enabled),
+            (self._set_remote_sync_toggle, self.config.sync_remote_setting),
+            (self._tray_remote_sync_act, self.config.sync_remote_setting),
             (self._dash_sens_toggle, self.config.sensitive_mode),
             (self._priv_sens_toggle, self.config.sensitive_mode),
             (self._tray_sens_act, self.config.sensitive_mode),
@@ -882,12 +1008,84 @@ class MainWindow(QMainWindow):
         self._cid_default.setText(self.config.client_ids.get("default", ""))
         self._cid_media.setText(self.config.client_ids.get("media", ""))
         self._cid_blender.setText(self.config.client_ids.get("blender", ""))
+        self._habitly_uid_edit.setText(self.config.habitly_uid)
+        self._habitly_sa_edit.setText(self.config.habitly_service_account_path)
+        self._spin_habitly_flush.setValue(float(self.config.habitly_flush_interval))
 
     def _on_toggle_rpc(self, checked: bool) -> None:
-        self.config.enabled = bool(checked)
+        self.config.discord_rpc_enabled = bool(checked)
         self.config.save()
         self._sync_controls_from_config()
         self.worker.refresh()
+
+    def _on_toggle_habitly(self, checked: bool) -> None:
+        self.config.habitly_telemetry_enabled = bool(checked)
+        self.config.save()
+        self._sync_controls_from_config()
+        self.worker.push_habitly_sync(bool(checked))
+        self.worker.refresh()
+
+    def _on_toggle_remote_sync(self, checked: bool) -> None:
+        self.config.sync_remote_setting = bool(checked)
+        self.config.save()
+        self._sync_controls_from_config()
+        self.worker.refresh()
+
+    def _on_remote_habitly_sync_changed(self, enabled: bool) -> None:
+        self.config.habitly_telemetry_enabled = bool(enabled)
+        self._sync_controls_from_config()
+
+    def _on_browse_service_account(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Habitly Service Account JSON",
+            os.getcwd(),
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if path:
+            self._habitly_sa_edit.setText(path)
+
+    def _open_habitly_setup_tab(self) -> None:
+        self._switch_page(3)
+        self._habitly_uid_edit.setFocus()
+
+    def _refresh_habitly_setup_prompt(self) -> None:
+        uid = (self.config.habitly_uid or "").strip()
+        sa_path = HabitlyTelemetryBridge.resolve_service_account_path(
+            self.config.habitly_service_account_path
+        )
+        sa_exists = bool(sa_path and os.path.exists(sa_path))
+        if not self.config.habitly_telemetry_enabled:
+            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Paused by user")
+            self._habitly_setup_btn.setVisible(False)
+        elif not uid or not sa_exists:
+            missing = []
+            if not uid:
+                missing.append("Firebase User UID")
+            if not sa_exists:
+                missing.append("habitly-service-account.json")
+            self._habitly_telemetry_lbl.setText(
+                f"Habitly Telemetry: Setup required ({' & '.join(missing)} missing in {get_app_data_dir()})"
+            )
+            self._habitly_setup_btn.setVisible(True)
+        else:
+            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Connecting to Firestore…")
+            self._habitly_setup_btn.setVisible(False)
+
+    def _on_save_habitly_settings(self) -> None:
+        self.config.habitly_uid = self._habitly_uid_edit.text().strip()
+        self.config.habitly_service_account_path = (
+            self._habitly_sa_edit.text().strip() or "habitly-service-account.json"
+        )
+        self.config.habitly_flush_interval = float(self._spin_habitly_flush.value())
+        self.config.save()
+        self._refresh_habitly_setup_prompt()
+        self.worker.refresh()
+        QMessageBox.information(self, APP_NAME, "Habitly telemetry settings saved and applied.")
+
+    def _on_flush_habitly_now(self) -> None:
+        self.worker.flush_habitly()
+        QMessageBox.information(self, APP_NAME, "Requested immediate Habitly telemetry flush.")
 
     def _on_toggle_sensitive(self, checked: bool) -> None:
         self.config.sensitive_mode = bool(checked)
@@ -1216,11 +1414,35 @@ class MainWindow(QMainWindow):
             f"Transport: {detail}  •  Updates sent: {state.get('updates_sent', 0)}  •  Uptime: {uptime}s"
         )
 
+        hab = state.get("habitly_status") or {}
+        if not state.get("habitly_telemetry_enabled", True):
+            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Paused by user")
+            self._habitly_setup_btn.setVisible(False)
+        elif not hab.get("configured"):
+            self._habitly_telemetry_lbl.setText(
+                f"Habitly Telemetry: Setup required — add Firebase UID & habitly-service-account.json in Settings"
+            )
+            self._habitly_setup_btn.setVisible(True)
+        else:
+            self._habitly_setup_btn.setVisible(False)
+            mins = hab.get("buffered_minutes") or {}
+            last_flush = hab.get("last_flush") or "live"
+            conn_lbl = "Connected" if hab.get("connected") else "Connecting…"
+            err = f"  •  Error: {hab['last_error']}" if hab.get("last_error") else ""
+            self._habitly_telemetry_lbl.setText(
+                f"Habitly Telemetry: {conn_lbl} ({hab.get('backend')})  •  "
+                f"{hab.get('current_app')} [{hab.get('current_category')}]  •  "
+                f"Buffered: G {mins.get('gaming', 0):.1f}m / F {mins.get('focus', 0):.1f}m  •  "
+                f"Last sync: {last_flush}{err}"
+            )
+
         act = state.get("activity")
         if not act:
-            self._rpc_verb_lbl.setText("PAUSED")
-            self._rpc_app_lbl.setText("Rich Presence is turned off")
-            self._rpc_details_lbl.setText("Toggle Rich Presence ON to resume broadcasting")
+            self._rpc_verb_lbl.setText("DISCORD RPC OFF")
+            self._rpc_app_lbl.setText("Show Activity on Discord is off")
+            self._rpc_details_lbl.setText(
+                "Detector loop remains active for Habitly telemetry. Toggle Discord ON to resume."
+            )
             self._rpc_state_lbl.setText("—")
             self._rpc_elapsed_lbl.setText("00:00 elapsed")
             self._large_icon_lbl.setPixmap(_rounded_pixmap(self._app_icon.pixmap(72, 72), 72, 12))

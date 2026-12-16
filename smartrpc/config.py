@@ -7,7 +7,7 @@ import os
 import tempfile
 
 from smartrpc import APP_NAME
-from smartrpc.paths import get_app_data_dir, migrate_legacy_files
+from smartrpc.paths import get_app_data_dir, get_exe_dir, is_frozen, migrate_legacy_files
 
 logger = logging.getLogger(APP_NAME)
 
@@ -60,7 +60,14 @@ DEFAULT_NATIVE_GAME_KEYWORDS: list[str] = [
 class AppConfig:
     """Full configuration persisted to rpc_config.json."""
 
-    enabled: bool = True
+    discord_rpc_enabled: bool = True
+    habitly_telemetry_enabled: bool = True
+    sync_remote_setting: bool = True
+    habitly_uid: str = ""
+    habitly_service_account_path: str = "habitly-service-account.json"
+    habitly_flush_interval: float = 30.0
+    habitly_sync_poll_interval: float = 30.0
+
     start_with_windows: bool = True
     start_minimized: bool = True
     minimize_to_tray: bool = True
@@ -100,11 +107,26 @@ class AppConfig:
         self.ignored_apps = sorted({a.strip().lower() for a in self.ignored_apps if a and a.strip()})
         self.blacklist_keywords = [k.strip().lower() for k in self.blacklist_keywords if k and k.strip()]
 
+    @property
+    def enabled(self) -> bool:
+        """Backward-compatible alias for discord_rpc_enabled."""
+        return self.discord_rpc_enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        self.discord_rpc_enabled = bool(value)
+
     @staticmethod
     def default_config_path() -> str:
         data_dir = get_app_data_dir()
         migrate_legacy_files(data_dir)
-        return os.path.join(data_dir, "rpc_config.json")
+        data_cfg = os.path.join(data_dir, "rpc_config.json")
+        if os.path.exists(data_cfg):
+            return data_cfg
+        exe_cfg = os.path.join(get_exe_dir(), "rpc_config.json")
+        if os.path.exists(exe_cfg):
+            return exe_cfg
+        return data_cfg
 
     @classmethod
     def load(cls, path: str | None = None) -> "AppConfig":
@@ -115,7 +137,11 @@ class AppConfig:
                 with open(target, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 if isinstance(raw, dict):
+                    if "discord_rpc_enabled" not in raw and "enabled" in raw:
+                        cfg.discord_rpc_enabled = bool(raw["enabled"])
                     for key, val in raw.items():
+                        if key == "enabled":
+                            continue
                         if hasattr(cfg, key):
                             setattr(cfg, key, val)
                 cfg.__post_init__()
