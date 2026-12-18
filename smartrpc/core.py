@@ -1934,12 +1934,21 @@ class PresenceManager:
 
     def push_habitly_sync_state(self, enabled: bool) -> None:
         """Sync local Habitly telemetry toggle change to Firestore asynchronously."""
-        if self.config.sync_remote_setting and self.habitly_bridge.is_configured:
+        if not self.habitly_bridge.is_configured:
+            return
+        if self.config.sync_remote_setting:
             threading.Thread(
                 target=self.habitly_bridge.push_sync_enabled,
                 args=(bool(enabled),),
                 daemon=True,
                 name="HabitlyPushSync",
+            ).start()
+        else:
+            threading.Thread(
+                target=self.habitly_bridge.send_heartbeat,
+                args=("online" if enabled else "paused",),
+                daemon=True,
+                name="HabitlyStatusUpdate",
             ).start()
 
     def flush_habitly_now(self) -> None:
@@ -2155,16 +2164,21 @@ class PresenceManager:
                             if self.on_app_seen:
                                 self.on_app_seen(exe, title, icon_url)
 
-                    # Habitly telemetry accumulation & 5-min flush (independent of Discord RPC)
+                    # Habitly telemetry accumulation & 30s flush (independent of Discord RPC)
                     if self.config.habitly_telemetry_enabled:
-                        self._was_habitly_enabled = True
+                        if not self._was_habitly_enabled:
+                            self._was_habitly_enabled = True
+                            if self.habitly_bridge.is_configured:
+                                await self.habitly_bridge.send_heartbeat_async("online")
                         self.habitly_bridge.record_activity(meta, effective_data, dt_sec)
                         if self.habitly_bridge.should_flush():
                             await self.habitly_bridge.flush_async()
                     else:
                         if self._was_habitly_enabled:
                             self._was_habitly_enabled = False
-                            await self.habitly_bridge.flush_async()
+                            if self.habitly_bridge.is_configured:
+                                await self.habitly_bridge.flush_async()
+                                await self.habitly_bridge.send_heartbeat_async("paused")
 
                     # Discord Rich Presence transport (independent of Habitly telemetry)
                     if not self.config.discord_rpc_enabled:

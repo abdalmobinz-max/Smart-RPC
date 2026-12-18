@@ -463,11 +463,12 @@ class HabitlyTelemetryBridge:
             self._firestore_client = None
             self._init_backend()
 
-    def send_heartbeat(self) -> bool:
-        """Write an immediate online heartbeat so Habitly flips to Live Connected on startup."""
+    def send_heartbeat(self, status: str = "online") -> bool:
+        """Write an immediate telemetry status heartbeat ('online' or 'paused') to Firestore."""
         if not self.is_configured:
             self._connected = False
             return False
+        clean_status = status if status in {"online", "paused", "offline"} else "online"
         date_str = datetime.now().strftime("%Y-%m-%d")
         try:
             if self._backend in {"firebase-admin", "google-cloud-firestore"}:
@@ -481,7 +482,7 @@ class HabitlyTelemetryBridge:
                 doc_ref.set(
                     {
                         "source": "smart-rpc",
-                        "status": "online",
+                        "status": clean_status,
                         "updatedAt": fs.SERVER_TIMESTAMP,
                     },
                     merge=True,
@@ -499,7 +500,7 @@ class HabitlyTelemetryBridge:
                                 "name": doc_name,
                                 "fields": {
                                     "source": {"stringValue": "smart-rpc"},
-                                    "status": {"stringValue": "online"},
+                                    "status": {"stringValue": clean_status},
                                 },
                             },
                             "updateMask": {"fieldPaths": ["source", "status"]},
@@ -515,18 +516,18 @@ class HabitlyTelemetryBridge:
                     ]
                 }
                 self._rest_request("POST", commit_url, body)
-            self._connected = True
+            self._connected = clean_status == "online"
             self._last_error = None
-            logger.info("Sent initial Habitly telemetry heartbeat [%s] (Live • Connected).", date_str)
+            logger.info("Sent Habitly telemetry heartbeat [%s] (status=%s).", date_str, clean_status)
             return True
         except Exception as exc:
             self._connected = False
             self._last_error = str(exc)
-            logger.warning("Initial Habitly heartbeat failed: %s", exc)
+            logger.warning("Habitly heartbeat failed: %s", exc)
             return False
 
-    async def send_heartbeat_async(self) -> bool:
-        return await asyncio.to_thread(self.send_heartbeat)
+    async def send_heartbeat_async(self, status: str = "online") -> bool:
+        return await asyncio.to_thread(self.send_heartbeat, status)
 
     @property
     def is_configured(self) -> bool:
@@ -934,10 +935,11 @@ class HabitlyTelemetryBridge:
             return None
 
     def push_sync_enabled(self, enabled: bool) -> bool:
-        """Write users/{uid}.settings.rpcSyncEnabled to Firestore."""
+        """Write users/{uid}.settings.rpcSyncEnabled and telemetry status to Firestore."""
         if not self.is_configured:
             return False
         self._last_remote_sync = bool(enabled)
+        ok = False
         try:
             if self._backend in {"firebase-admin", "google-cloud-firestore"}:
                 fs = self._firestore_mod
@@ -948,32 +950,33 @@ class HabitlyTelemetryBridge:
                     },
                     merge=True,
                 )
-                return True
-
-            doc_name = self._doc_resource_name("users", self.uid)
-            url = (
-                f"https://firestore.googleapis.com/v1/{doc_name}"
-                "?updateMask.fieldPaths=settings.rpcSyncEnabled"
-            )
-            self._rest_request(
-                "PATCH",
-                url,
-                {
-                    "fields": {
-                        "settings": {
-                            "mapValue": {
-                                "fields": {
-                                    "rpcSyncEnabled": {"booleanValue": bool(enabled)}
+                ok = True
+            else:
+                doc_name = self._doc_resource_name("users", self.uid)
+                url = (
+                    f"https://firestore.googleapis.com/v1/{doc_name}"
+                    "?updateMask.fieldPaths=settings.rpcSyncEnabled"
+                )
+                self._rest_request(
+                    "PATCH",
+                    url,
+                    {
+                        "fields": {
+                            "settings": {
+                                "mapValue": {
+                                    "fields": {
+                                        "rpcSyncEnabled": {"booleanValue": bool(enabled)}
+                                    }
                                 }
                             }
                         }
-                    }
-                },
-            )
-            return True
+                    },
+                )
+                ok = True
         except Exception as exc:
             logger.warning("Failed to push rpcSyncEnabled to Firestore: %s", exc)
-            return False
+        self.send_heartbeat("online" if enabled else "paused")
+        return ok
 
     def start_sync_listener(self, on_change: Callable[[bool], None]) -> None:
         """Listen for remote changes to users/{uid}.settings.rpcSyncEnabled."""
