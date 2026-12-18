@@ -1,12 +1,12 @@
 <div align="center">
 
-# SmartRPC — Project Luna (`v1.2.0`)
+# SmartRPC — Project Luna (`v1.2.1`)
 
 **Intelligent, Privacy-First Discord Rich Presence & [Habitly Pro](https://github.com/abdalmobinz-max/Habitly) Telemetry Manager for Windows 10 & 11**
 
-[![Habitly Pro](https://img.shields.io/badge/Companion-Habitly%20Pro%20v1.0.0-173e2f?style=for-the-badge)](https://github.com/abdalmobinz-max/Habitly)
+[![Habitly Pro](https://img.shields.io/badge/Companion-Habitly%20Pro%20v1.0.1-173e2f?style=for-the-badge)](https://github.com/abdalmobinz-max/Habitly)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=for-the-badge&logo=windows)
-![Version](https://img.shields.io/badge/Release-v1.2.0-5865F2?style=for-the-badge)
+![Version](https://img.shields.io/badge/Release-v1.2.1-5865F2?style=for-the-badge)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![UI](https://img.shields.io/badge/UI-PySide6%20(Qt6)-41CD52?style=for-the-badge&logo=qt&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-5865F2?style=for-the-badge)
@@ -19,7 +19,7 @@ Automatic Discord Rich Presence and whole-day [**Habitly Pro**](https://abdalmob
 
 ## Key Features
 
-- **Decoupled Dual-Toggle Architecture (`v1.2.0`)**:
+- **Decoupled Dual-Toggle Architecture (`v1.2.1`)**:
   - **`Show Activity on Discord` (`discord_rpc_enabled`)**: Controls Discord Rich Presence (`SET_ACTIVITY` via Vesktop Vencord CDP or Named Pipe IPC). Turning it off clears Discord presence immediately while keeping the background window/process detector running.
   - **`Sync Telemetry to Habitly` (`habitly_telemetry_enabled`)**: Persists **whole-day cumulative screen time** (`gaming`, `focus`, `other`, per-app breakdowns, `appCategories`, and timestamped session `logs` in `%APPDATA%\SmartRPC\telemetry_history.json`) so totals never reset on sync flushes. Sends an immediate `"online"` startup heartbeat (`Live • Connected` within ~2s) and atomically flushes `Increment` updates every **30 seconds** and on clean exit (`atexit` / signal / tray Quit) to Firestore `users/{uid}/telemetry/{YYYY-MM-DD}`.
   - **`Two-Way Remote Toggle Sync` (`sync_remote_setting`)**: Mirrors `users/{uid}.settings.rpcSyncEnabled` between [Habitly Pro](https://github.com/abdalmobinz-max/Habitly) and SmartRPC.
@@ -40,20 +40,20 @@ Automatic Discord Rich Presence and whole-day [**Habitly Pro**](https://abdalmob
 
 ---
 
-## Download & Setup (`release/v1.2.0/`)
+## Download & Setup (`release/v1.2.1/`)
 
-### Option 1: Windows Setup Installer (`SmartRPC-v1.2.0-Setup.exe`) *(Recommended)*
-1. Download and run **`SmartRPC-v1.2.0-Setup.exe`** from the [Releases page](https://github.com/abdalmobinz-max/Smart-RPC/releases).
+### Option 1: Windows Setup Installer (`SmartRPC-v1.2.1-Setup.exe`) *(Recommended)*
+1. Download and run **`SmartRPC-v1.2.1-Setup.exe`** from the [Releases page](https://github.com/abdalmobinz-max/Smart-RPC/releases).
 2. Automatically closes any older running `SmartRPC` process and upgrades your `%LocalAppData%\Programs\SmartRPC\` installation **in-place** with Start Menu shortcuts and optional Windows auto-start.
 3. Open **Settings** in SmartRPC to paste your **Habitly Firebase UID** and link your `habitly-service-account.json` key.
 
-### Option 2: Portable Executable (`SmartRPC-v1.2.0.exe`)
-1. Download **`SmartRPC-v1.2.0.exe`** from the [Releases page](https://github.com/abdalmobinz-max/Smart-RPC/releases).
+### Option 2: Portable Executable (`SmartRPC-v1.2.1.exe`)
+1. Download **`SmartRPC-v1.2.1.exe`** from the [Releases page](https://github.com/abdalmobinz-max/Smart-RPC/releases).
 2. *(Optional for Habitly Pro Telemetry)* Place your Firebase Admin service account JSON beside the `.exe` or inside `%APPDATA%\SmartRPC\` as **`habitly-service-account.json`** (see `habitly-service-account.example.json`).
-3. Double-click **`SmartRPC-v1.2.0.exe`** — `rpc_config.json` is auto-created in `%APPDATA%\SmartRPC\` (or beside the `.exe` if `portable.flag` exists; never bundled inside the binary).
+3. Double-click **`SmartRPC-v1.2.1.exe`** — `rpc_config.json` is auto-created in `%APPDATA%\SmartRPC\` (or beside the `.exe` if `portable.flag` exists; never bundled inside the binary).
 
-### Option 3: Build From Source (`SmartRPC-v1.2.0-source.zip`)
-1. Extract **`SmartRPC-v1.2.0-source.zip`** (or clone `https://github.com/abdalmobinz-max/Smart-RPC.git`).
+### Option 3: Build From Source (`SmartRPC-v1.2.1-source.zip`)
+1. Extract **`SmartRPC-v1.2.1-source.zip`** (or clone `https://github.com/abdalmobinz-max/Smart-RPC.git`).
 2. Install Python 3.10–3.12 dependencies:
    ```powershell
    pip install -r requirements.txt
@@ -66,7 +66,7 @@ Automatic Discord Rich Presence and whole-day [**Habitly Pro**](https://abdalmob
    python source_code.py --headless      # Console mode (d/h/r/f/s/q runtime commands)
    python source_code.py --self-test     # Run built-in engine self-tests
    ```
-4. Rebuild `release/v1.2.0/SmartRPC-v1.2.0.exe`, `SmartRPC-v1.2.0-source.zip`, and `SmartRPC-v1.2.0-Setup.exe`:
+4. Rebuild `release/v1.2.1/SmartRPC-v1.2.1.exe`, `SmartRPC-v1.2.1-source.zip`, and `SmartRPC-v1.2.1-Setup.exe`:
    ```powershell
    powershell -ExecutionPolicy Bypass -File build.ps1
    ```
@@ -134,7 +134,7 @@ service cloud.firestore {
 ```text
 ├── source_code.py                       # Entry point (single-instance mutex, GUI, CLI flags)
 ├── smartrpc/
-│   ├── __init__.py                      # App metadata (VERSION = "1.2.0")
+│   ├── __init__.py                      # App metadata (VERSION = "1.2.1")
 │   ├── config.py                        # External rpc_config.json loader & toggles
 │   ├── core.py                          # ActivityDetector, IPC/CDP bridges & PresenceManager
 │   ├── habitly_bridge.py                # Whole-day telemetry accumulator + Firestore REST/SDK bridge
@@ -144,12 +144,12 @@ service cloud.firestore {
 │   ├── assets/                          # SmartRPC blue lightning-bolt icon (.ico/.png)
 │   └── ui/                              # PySide6 Dashboard, Apps, Privacy, Settings & Tray
 ├── tests/                               # Unit & offscreen GUI tests (test_habitly_bridge, test_app)
-├── installer/SmartRPC.iss               # Inno Setup 6 in-place installer script (v1.2.0)
-├── SmartRPC.spec                        # PyInstaller spec -> SmartRPC-v1.2.0.exe
-├── build.ps1                            # Builds release/v1.2.0/ exe, Setup exe & source zip
+├── installer/SmartRPC.iss               # Inno Setup 6 in-place installer script (v1.2.1)
+├── SmartRPC.spec                        # PyInstaller spec -> SmartRPC-v1.2.1.exe
+├── build.ps1                            # Builds release/v1.2.1/ exe, Setup exe & source zip
 ├── rpc_config.example.json              # Sample configuration
 ├── habitly-service-account.example.json # Sample Firebase service account template
-└── release/v1.2.0/                      # SmartRPC-v1.2.0-Setup.exe, exe, source.zip & RELEASE_NOTES.md
+└── release/v1.2.1/                      # SmartRPC-v1.2.1-Setup.exe, exe, source.zip & RELEASE_NOTES.md
 ```
 
 ## License

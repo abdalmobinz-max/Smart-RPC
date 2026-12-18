@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for SmartRPC v1.2.0 Standalone Windows Executable."""
+"""PyInstaller spec for SmartRPC v1.2.1 Standalone Windows Executable."""
 
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -91,7 +91,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="SmartRPC-v1.2.0",
+    name="SmartRPC-v1.2.1",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -168,7 +168,7 @@ def get_installed_exe_path() -> str:
 
 
 def install_in_place_and_relaunch(argv: list[str] | None, config: AppConfig, force: bool = False) -> bool:
-    """Copy frozen SmartRPC-v1.2.0.exe into %LocalAppData%\\Programs\\SmartRPC\\SmartRPC.exe, update shortcuts, and relaunch."""
+    """Copy frozen SmartRPC-v1.2.1.exe into %LocalAppData%\\Programs\\SmartRPC\\SmartRPC.exe, update shortcuts, and relaunch."""
     if not is_frozen():
         return False
     exe_path = os.path.abspath(sys.executable)

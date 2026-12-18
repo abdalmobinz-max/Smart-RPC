@@ -142,7 +142,7 @@ class MainWindow(QMainWindow):
         # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(256)
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(16, 20, 16, 16)
         sb_layout.setSpacing(6)
@@ -169,8 +169,8 @@ class MainWindow(QMainWindow):
         self._nav_buttons: list[QPushButton] = []
         nav_items = [
             ("Dashboard", 0),
-            ("Apps & Visibility", 1),
-            ("Privacy & Sensitive", 2),
+            ("Apps && Visibility", 1),
+            ("Privacy && Sensitive", 2),
             ("Settings", 3),
             ("Activity Logs", 4),
         ]
@@ -196,22 +196,24 @@ class MainWindow(QMainWindow):
         sb_st_layout.addWidget(self._sb_pill)
 
         sb_toggle_row = QHBoxLayout()
+        sb_toggle_row.setSpacing(8)
         sb_toggle_lbl = QLabel("Show Activity on Discord")
-        sb_toggle_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5; font-size: 12px;")
+        sb_toggle_lbl.setWordWrap(True)
+        sb_toggle_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5; font-size: 11px;")
         self._sb_rpc_toggle = ToggleSwitch()
         self._sb_rpc_toggle.toggled.connect(self._on_toggle_rpc)
-        sb_toggle_row.addWidget(sb_toggle_lbl)
-        sb_toggle_row.addStretch()
+        sb_toggle_row.addWidget(sb_toggle_lbl, stretch=1)
         sb_toggle_row.addWidget(self._sb_rpc_toggle)
         sb_st_layout.addLayout(sb_toggle_row)
 
         sb_hab_row = QHBoxLayout()
+        sb_hab_row.setSpacing(8)
         sb_hab_lbl = QLabel("Sync Telemetry to Habitly")
-        sb_hab_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5; font-size: 12px;")
+        sb_hab_lbl.setWordWrap(True)
+        sb_hab_lbl.setStyleSheet("font-weight: 600; color: #f2f3f5; font-size: 11px;")
         self._sb_habitly_toggle = ToggleSwitch(active_color="#23a55a")
         self._sb_habitly_toggle.toggled.connect(self._on_toggle_habitly)
-        sb_hab_row.addWidget(sb_hab_lbl)
-        sb_hab_row.addStretch()
+        sb_hab_row.addWidget(sb_hab_lbl, stretch=1)
         sb_hab_row.addWidget(self._sb_habitly_toggle)
         sb_st_layout.addLayout(sb_hab_row)
 
