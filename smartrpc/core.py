@@ -34,6 +34,15 @@ import winerror
 from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as MediaManager
 
 from smartrpc import APP_NAME, LEGACY_MUTEX_NAME, MUTEX_NAME, VERSION
+from smartrpc.browser_bridge import (
+    BrowserBridgeServer,
+    BrowserBridgeStateStore,
+    browser_gsmtc_matches_tab,
+    build_browser_rpc_payload,
+    is_native_discord_domain,
+    normalize_domain,
+    validate_discord_image_url,
+)
 from smartrpc.config import AppConfig
 from smartrpc.habitly_bridge import HabitlyTelemetryBridge
 
@@ -180,7 +189,38 @@ EXT_LANG_MAP = {
 }
 
 BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe"}
+BROWSER_GSMTC_TOKENS = ("brave", "chrome", "msedge", "edge", "firefox", "opera", "vivaldi", "chromium")
+NATIVE_DISCORD_INTEGRATED_APPS = {
+    "spotify.exe",
+    "crunchyroll.exe",
+    "plex.exe",
+    "plexhtpc.exe",
+    "netflix.exe",
+}
+NATIVE_DISCORD_BROWSER_WEB_APPS = {"spotify.exe", "crunchyroll.exe", "plex.exe"}
+NATIVE_DISCORD_GSMTC_TOKENS = ("spotify", "crunchyroll", "plex", "netflix")
 TERMINALS = {"windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe"}
+
+
+def is_browser_gsmtc_source(source_app: str | None) -> bool:
+    """Return True if a Windows GSMTC session comes from a web browser."""
+    s = (source_app or "").strip().lower()
+    if not s or "spotify" in s:
+        return False
+    return any(tok in s for tok in BROWSER_GSMTC_TOKENS)
+
+
+def is_spotify_gsmtc_source(source_app: str | None) -> bool:
+    """Return True strictly when a Windows GSMTC session originates from Spotify."""
+    return "spotify" in (source_app or "").strip().lower()
+
+
+def is_native_discord_gsmtc_source(source_app: str | None) -> bool:
+    """Return True if Windows GSMTC audio comes from an app Discord integrates natively."""
+    s = (source_app or "").strip().lower()
+    if not s:
+        return False
+    return any(tok in s for tok in NATIVE_DISCORD_GSMTC_TOKENS)
 FALLBACK_ICON_FILENAMES = ("windows-11.png", "microsoft-windows.png")
 BLOCKED_ICON_HOSTS = {"qu.ax", "catbox.moe", "0x0.st", "litterbox.catbox.moe"}
 
@@ -610,6 +650,11 @@ class VesktopVencordBridge:
             fit_rpc_text(data.get("small_text"), "Active") if data.get("small_image") else ""
         )
         start_ms = int(start_ts) * 1000
+        end_ts_val = data.get("end_ts")
+        if end_ts_val and int(end_ts_val) > int(start_ts):
+            timestamps_js = json.dumps({"start": start_ms, "end": int(end_ts_val) * 1000})
+        else:
+            timestamps_js = json.dumps({"start": start_ms})
 
         js = f"""
         (async () => {{
@@ -651,7 +696,7 @@ class VesktopVencordBridge:
                     status_display_type: 1,
                     details: {details},
                     state: {state},
-                    timestamps: {{ start: {start_ms} }},
+                    timestamps: {timestamps_js},
                     assets: Object.keys(assets).length ? assets : undefined
                 }}
             }});
@@ -778,10 +823,13 @@ class DirectDiscordIPC:
                 assets["small_image"] = data["small_image"]
                 assets["small_text"] = fit_rpc_text(data.get("small_text"), "Active")
 
+            ts_payload = {"start": int(start_ts)}
+            if data.get("end_ts") and int(data["end_ts"]) > int(start_ts):
+                ts_payload["end"] = int(data["end_ts"])
             activity = {
                 "details": fit_rpc_text(data["details"], "Active"),
                 "state": fit_rpc_text(data["state"], "Using App"),
-                "timestamps": {"start": int(start_ts)},
+                "timestamps": ts_payload,
                 "assets": assets,
             }
             if modern_fields:
@@ -870,13 +918,21 @@ class DirectDiscordIPC:
 class ActivityDetector:
     """Detects foreground window context, sensitive mode blocks, ignored apps, and media."""
 
-    def __init__(self, config: AppConfig, icons: IconResolver, http_pool: HttpPool):
+    def __init__(
+        self,
+        config: AppConfig,
+        icons: IconResolver,
+        http_pool: HttpPool,
+        browser_store: BrowserBridgeStateStore | None = None,
+    ):
         self.config = config
         self.icons = icons
         self.http_pool = http_pool
+        self.browser_store = browser_store
 
         self.art_cache = TTLCache(max_size=256, ttl=1800.0)
         self.url_cache = TTLCache(max_size=128, ttl=15.0)
+        self.media_image_cache = TTLCache(max_size=256, ttl=600.0)
         self.pid_exe_cache = TTLCache(max_size=512, ttl=10.0)
         self.project_sessions: dict[str, tuple[int, int]] = {}
         self._native_game_cache: tuple[bool, float] = (False, 0.0)
@@ -1049,19 +1105,31 @@ class ActivityDetector:
         art = await asyncio.to_thread(self._fetch_itunes_art_sync, query)
         return art or await self.icons.get_icon("spotify.exe")
 
-    async def build_media_payload(self, track: str, artist: str | None) -> dict:
+    async def build_media_payload(
+        self,
+        track: str,
+        artist: str | None,
+        source_app: str = "spotify",
+    ) -> dict:
+        is_spot = is_spotify_gsmtc_source(source_app)
+        app_label = "Spotify" if is_spot else "Music"
+        state_lbl = "Listening on Spotify" if is_spot else "Listening to Music"
+        small_img = f"{SELFHST_CDN}/spotify.png" if is_spot else DEFAULT_ICON_URL
+        art = await self.fetch_itunes_art(f"{track} {artist or ''}") if is_spot else await self.icons.get_icon("vlc.exe")
+        if is_spot and not art:
+            art = await self.icons.get_icon("spotify.exe")
         return {
             "profile": "media",
-            "app_name": "Music",
+            "app_name": app_label,
             "rpc_type": 2,
             "stack_type": 2,
             "details": f"{track} — {artist}"[:120] if artist else track[:120],
-            "state": "Listening to Music",
-            "large_image": await self.fetch_itunes_art(f"{track} {artist or ''}"),
-            "large_text": "Music",
-            "small_image": f"{SELFHST_CDN}/spotify.png",
-            "small_text": "Music",
-            "session_key": f"media:{track}",
+            "state": state_lbl,
+            "large_image": art,
+            "large_text": app_label,
+            "small_image": small_img,
+            "small_text": app_label,
+            "session_key": f"media:{app_label}:{track}",
         }
 
     async def parse_claude(self, title: str, mode: str = "desktop") -> dict:
@@ -1327,6 +1395,10 @@ class ActivityDetector:
             return "x.exe"
         if "open.spotify.com" in u or "spotify" in t:
             return "spotify.exe"
+        if "crunchyroll.com" in u or "crunchyroll" in t:
+            return "crunchyroll.exe"
+        if "plex.tv" in u or "app.plex.tv" in u:
+            return "plex.exe"
         if "figma" in t or "figma.com" in u:
             return "figma.exe"
         if "notion.so" in u or re.search(r"[-\u2013|]\s*notion\b", t):
@@ -1465,22 +1537,96 @@ class ActivityDetector:
         }
 
     @staticmethod
-    async def get_gsmtc_media() -> tuple[str | None, str | None]:
+    async def get_gsmtc_details(prefer: str = "music", target_exe: str = "") -> dict | None:
+        """Inspect Windows GSMTC sessions without mixing browser videos into Spotify/Music.
+
+        prefer='music'   -> returns genuine music playback (never browser tabs).
+        prefer='browser' -> returns active browser media session matching target_exe.
+        """
         try:
-            sessions = await MediaManager.request_async()
+            mgr = await MediaManager.request_async()
+            if not mgr:
+                return None
+            sessions = []
+            try:
+                raw_list = mgr.get_sessions()
+                if raw_list:
+                    sessions = list(raw_list)
+            except Exception:
+                pass
             if not sessions:
-                return None, None
-            current = sessions.get_current_session()
-            if not current:
-                return None, None
-            playback = current.get_playback_info()
-            if not playback or playback.playback_status != 4:
-                return None, None
-            info = await current.try_get_media_properties_async()
-            if info and info.title:
-                return info.title, (info.artist or None)
+                cur = mgr.get_current_session()
+                if cur:
+                    sessions = [cur]
+
+            target_tok = (target_exe or "").replace(".exe", "").lower()
+            candidates: list[dict] = []
+            for sess in sessions:
+                try:
+                    playback = sess.get_playback_info()
+                    if not playback or playback.playback_status != 4:
+                        continue
+                    info = await sess.try_get_media_properties_async()
+                    if not info or not info.title:
+                        continue
+                    source_app = str(getattr(sess, "source_app_user_model_id", "") or "")
+                    if is_native_discord_gsmtc_source(source_app):
+                        continue
+                    is_browser_src = is_browser_gsmtc_source(source_app)
+                    if prefer == "music" and is_browser_src:
+                        continue
+                    if prefer == "browser" and not is_browser_src:
+                        continue
+
+                    pos_sec = None
+                    dur_sec = None
+                    try:
+                        tl = sess.get_timeline_properties()
+                        if tl:
+                            end_s = tl.end_time.total_seconds()
+                            start_s = tl.start_time.total_seconds()
+                            pos_s = tl.position.total_seconds()
+                            span = end_s - start_s
+                            if span > 0 and 0 <= (pos_s - start_s) <= span + 2.0:
+                                pos_sec = pos_s - start_s
+                                dur_sec = span
+                    except Exception:
+                        pass
+
+                    candidates.append({
+                        "title": str(info.title),
+                        "artist": (str(info.artist) if info.artist else None),
+                        "source_app": source_app,
+                        "is_spotify": is_spotify_gsmtc_source(source_app),
+                        "position_sec": pos_sec,
+                        "duration_sec": dur_sec,
+                        "updated_wall": time.time(),
+                    })
+                except Exception:
+                    continue
+
+            if not candidates:
+                return None
+            if prefer == "music":
+                for c in candidates:
+                    if c["is_spotify"]:
+                        return c
+                return candidates[0]
+            if target_tok:
+                for c in candidates:
+                    if target_tok in c["source_app"].lower():
+                        return c
+            return candidates[0]
         except Exception:
             pass
+        return None
+
+    @staticmethod
+    async def get_gsmtc_media() -> tuple[str | None, str | None]:
+        """Return (track, artist) strictly for non-browser music sessions."""
+        det = await ActivityDetector.get_gsmtc_details(prefer="music")
+        if det:
+            return det["title"], det["artist"]
         return None, None
 
     def is_native_rpc_game(self, exe: str | None, title: str) -> bool:
@@ -1566,35 +1712,53 @@ class ActivityDetector:
 
         exe, title, hwnd = await asyncio.to_thread(self.get_active_window)
         browser_url = ""
+        fresh_bridge = None
+        recent_bridge = None
+        browser_gsmtc = None
         if exe in BROWSERS:
-            t_low = (title or "").lower()
-            if self.config.sensitive_mode or any(
-                k in t_low
-                for k in (
-                    "youtube",
-                    "twitch",
-                    "netflix",
-                    "reddit",
-                    "pinterest",
-                    "instagram",
-                    "midjourney",
-                    "runway",
-                    "chatgpt",
-                    "copilot",
-                    "spotify",
-                    "figma",
-                    "notion",
-                    "slack",
-                    "trello",
-                    "dropbox",
-                    "outlook",
-                    "whatsapp",
-                    "office",
-                    "claude",
-                    "/ x",
-                )
-            ):
-                browser_url = await self.get_browser_url(hwnd, title)
+            if self.browser_store and self.config.enable_browser_bridge:
+                fresh_bridge = self.browser_store.get_fresh_state(self.config.browser_bridge_ttl)
+                if not fresh_bridge:
+                    recent_bridge = self.browser_store.find_recent_by_title(title)
+            browser_gsmtc = await self.get_gsmtc_details(prefer="browser", target_exe=exe)
+            if fresh_bridge:
+                title = fresh_bridge.get("title") or title
+                browser_url = fresh_bridge.get("url") or ""
+            elif recent_bridge and recent_bridge.get("url"):
+                browser_url = recent_bridge.get("url") or ""
+            else:
+                t_low = (title or "").lower()
+                if (
+                    self.config.sensitive_mode
+                    or browser_gsmtc is not None
+                    or any(
+                        k in t_low
+                        for k in (
+                            "youtube",
+                            "twitch",
+                            "netflix",
+                            "reddit",
+                            "pinterest",
+                            "instagram",
+                            "midjourney",
+                            "runway",
+                            "chatgpt",
+                            "copilot",
+                            "spotify",
+                            "figma",
+                            "notion",
+                            "slack",
+                            "trello",
+                            "dropbox",
+                            "outlook",
+                            "whatsapp",
+                            "office",
+                            "claude",
+                            "/ x",
+                        )
+                    )
+                ):
+                    browser_url = await self.get_browser_url(hwnd, title)
 
         web_exe = self.detect_browser_webapp(title, browser_url) if exe in BROWSERS else None
         effective_exe = web_exe or (exe or "").lower()
@@ -1605,6 +1769,19 @@ class ActivityDetector:
         is_shell_fg = self.is_desktop_or_shell(exe, title)
         is_user_ignored = bool(
             (exe and exe.lower() in self.ignored_apps) or (web_exe and web_exe in self.ignored_apps)
+        )
+        is_native_domain = bool(
+            exe in BROWSERS
+            and (
+                (fresh_bridge and is_native_discord_domain(fresh_bridge.get("domain"), fresh_bridge.get("url")))
+                or is_native_discord_domain("", browser_url)
+            )
+        )
+        is_native_integrated = bool(
+            is_game_fg
+            or (exe and exe.lower() in NATIVE_DISCORD_INTEGRATED_APPS)
+            or (web_exe and web_exe in NATIVE_DISCORD_BROWSER_WEB_APPS)
+            or is_native_domain
         )
 
         blocked_info = None
@@ -1629,35 +1806,49 @@ class ActivityDetector:
                 "session_key": "private:idle",
             }
 
+        if not data and is_native_integrated:
+            # Yield cleanly so Discord's native game / Spotify / Crunchyroll integration handles it
+            self.pinned_announced_for = None
+            meta = {
+                "exe": effective_exe if web_exe else (exe or ""),
+                "raw_exe": exe or "",
+                "web_exe": web_exe,
+                "is_game_fg": is_game_fg,
+                "title": title or "",
+                "blocked": None,
+                "ignored_exe": None,
+                "is_shell": is_shell_fg,
+                "browser_bridge_active": bool(fresh_bridge),
+                "yielded_native_discord": True,
+            }
+            return None, int(time.time()), meta
+
         if not data and (
-            is_game_fg
-            or is_user_ignored
+            is_user_ignored
             or (self.config.ignore_discord_focus and is_discord_fg)
             or is_shell_fg
         ):
-            if is_game_fg and self.pinned_announced_for != exe:
-                logger.info("Keeping active task pinned while %s is focused (+1 stack)", exe)
-                self.pinned_announced_for = exe
-            elif not is_game_fg:
-                self.pinned_announced_for = None
+            self.pinned_announced_for = None
 
             if self.last_work_data:
                 data = self.last_work_data.copy()
             else:
-                track, artist = await self.get_gsmtc_media()
-                if track:
-                    data = await self.build_media_payload(track, artist)
+                music_gsmtc = await self.get_gsmtc_details(prefer="music")
+                if music_gsmtc:
+                    data = await self.build_media_payload(
+                        music_gsmtc["title"], music_gsmtc["artist"], music_gsmtc["source_app"]
+                    )
                 else:
                     data = {
                         "profile": "default",
                         "app_name": "Desktop",
-                        "rpc_type": 3 if is_game_fg else 0,
+                        "rpc_type": 0,
                         "stack_type": 3,
-                        "details": "Multitasking" if is_game_fg else "Idle",
-                        "state": "In Background" if is_game_fg else "On Desktop",
+                        "details": "Idle",
+                        "state": "On Desktop",
                         "large_image": DEFAULT_ICON_URL,
                         "large_text": "Windows",
-                        "session_key": "app:multitasking" if is_game_fg else "app:desktop",
+                        "session_key": "app:desktop",
                     }
         else:
             self.pinned_announced_for = None
@@ -1794,15 +1985,78 @@ class ActivityDetector:
                     "session_key": "app:explorer",
                 }
             elif exe in BROWSERS:
+                fallback_icon = await self.icons.get_icon(exe)
+                curated_icon = ""
                 if web_exe:
+                    raw_curated = await self.icons.get_icon(web_exe)
+                    if raw_curated and raw_curated != DEFAULT_ICON_URL and raw_curated != fallback_icon:
+                        curated_icon = raw_curated
+
+                async def _build_validated_browser(state_dict: dict) -> dict | None:
+                    candidates: list[str] = []
+                    for c_key in ("thumbnail_url", "favicon_url"):
+                        val = str(state_dict.get(c_key) or "").strip()
+                        if val.startswith(("http://", "https://")) and len(val) <= 256:
+                            candidates.append(val)
+                    dom = normalize_domain(state_dict.get("domain"), state_dict.get("url"))
+                    if dom and "." in dom and not curated_icon:
+                        s2 = f"https://www.google.com/s2/favicons?domain={urllib.parse.quote(dom, safe='')}&sz=128"
+                        candidates.append(s2)
+
+                    to_check = [u for u in dict.fromkeys(candidates) if self.media_image_cache.get(u) is None]
+                    if to_check:
+                        def _batch_check(urls: list[str]) -> None:
+                            sess = self.http_pool.get_session()
+                            for u in urls:
+                                validate_discord_image_url(u, sess, self.media_image_cache)
+                        await asyncio.to_thread(_batch_check, to_check)
+
+                    def _sync_validate(u: str) -> str:
+                        return validate_discord_image_url(u, self.http_pool.get_session(), self.media_image_cache)
+
+                    return build_browser_rpc_payload(
+                        state_dict,
+                        fallback_icon_url=fallback_icon,
+                        gsmtc_media=browser_gsmtc,
+                        curated_site_icon=curated_icon,
+                        image_validator=_sync_validate,
+                    )
+
+                if fresh_bridge:
+                    data = await _build_validated_browser(fresh_bridge)
+                elif browser_gsmtc and browser_gsmtc_matches_tab(
+                    browser_gsmtc.get("title"),
+                    browser_gsmtc.get("artist"),
+                    title,
+                    (recent_bridge or {}).get("domain") or browser_url,
+                ):
+                    merged_state = {
+                        **(recent_bridge or {}),
+                        "title": title,
+                        "url": browser_url or (recent_bridge or {}).get("url") or "",
+                        "domain": (recent_bridge or {}).get("domain") or "",
+                        "is_playing": True,
+                    }
+                    data = await _build_validated_browser(merged_state)
+                elif web_exe:
                     data = await self.parse_browser_webapp(web_exe, title, browser_url)
+                elif recent_bridge:
+                    data = await _build_validated_browser(
+                        {
+                            **recent_bridge,
+                            "title": title,
+                            "is_playing": False,
+                        }
+                    )
                 else:
                     data = await self.parse_browser(title, exe)
 
         if not data:
-            track, artist = await self.get_gsmtc_media()
-            if track:
-                data = await self.build_media_payload(track, artist)
+            music_gsmtc = await self.get_gsmtc_details(prefer="music")
+            if music_gsmtc:
+                data = await self.build_media_payload(
+                    music_gsmtc["title"], music_gsmtc["artist"], music_gsmtc["source_app"]
+                )
 
         if not data:
             clean_app = exe.replace(".exe", "").replace("_", " ").title() if exe else "Windows"
@@ -1834,7 +2088,10 @@ class ActivityDetector:
         if await self.is_any_native_game_running():
             effective_data["rpc_type"] = effective_data.get("stack_type", 3)
 
-        start_ts = self.get_sticky_start(effective_data["session_key"])
+        if effective_data.get("start_ts_override") is not None:
+            start_ts = int(effective_data.pop("start_ts_override"))
+        else:
+            start_ts = self.get_sticky_start(effective_data["session_key"])
         meta = {
             "exe": effective_exe if web_exe else (exe or ""),
             "raw_exe": exe or "",
@@ -1844,6 +2101,7 @@ class ActivityDetector:
             "blocked": blocked_info,
             "ignored_exe": effective_exe if is_user_ignored else None,
             "is_shell": is_shell_fg,
+            "browser_bridge_active": bool(fresh_bridge),
         }
         return effective_data, start_ts, meta
 
@@ -1863,6 +2121,8 @@ class PresenceManager:
         on_app_seen: Callable[[str, str, str], None] | None = None,
         on_habitly_sync_changed: Callable[[bool], None] | None = None,
         habitly_bridge: HabitlyTelemetryBridge | None = None,
+        enable_browser_bridge: bool | None = None,
+        yield_discord_ipc_when: Callable[[], bool] | None = None,
     ):
         self.config = config
         self.dry_run = dry_run
@@ -1871,10 +2131,20 @@ class PresenceManager:
         self.on_blocked = on_blocked
         self.on_app_seen = on_app_seen
         self.on_habitly_sync_changed = on_habitly_sync_changed
+        self._yield_discord_ipc_when = yield_discord_ipc_when
 
         self.http_pool = HttpPool()
         self.icons = IconResolver(config.icon_cache_file, self.http_pool)
-        self.detector = ActivityDetector(config, self.icons, self.http_pool)
+        self.browser_store = BrowserBridgeStateStore(ttl_seconds=config.browser_bridge_ttl)
+        self.detector = ActivityDetector(config, self.icons, self.http_pool, browser_store=self.browser_store)
+        bridge_enabled = (
+            config.enable_browser_bridge if enable_browser_bridge is None else bool(enable_browser_bridge)
+        )
+        self.browser_bridge = (
+            BrowserBridgeServer(store=self.browser_store, port=config.browser_bridge_port)
+            if bridge_enabled
+            else None
+        )
         self.habitly_bridge = habitly_bridge or HabitlyTelemetryBridge(
             uid=config.habitly_uid,
             service_account_path=config.habitly_service_account_path,
@@ -1898,6 +2168,10 @@ class PresenceManager:
         self._was_habitly_enabled = config.habitly_telemetry_enabled
         self._last_blocked_notify: tuple[str, float] = ("", 0.0)
         self._seen_exes_session: dict[str, str] = {}
+        self._competing_rpc_process: str | None = None
+        self._last_conflict_check: float = 0.0
+        self._conflict_warned: bool = False
+        self._yielded_external_active: bool = False
 
         self.start_time = time.monotonic()
         self.updates_sent = 0
@@ -1910,6 +2184,7 @@ class PresenceManager:
     def trigger_refresh(self) -> None:
         """Wake loop immediately after a GUI setting change."""
         self.last_payload = None
+        self.browser_store.ttl_seconds = max(5.0, float(self.config.browser_bridge_ttl or 25.0))
         self.habitly_bridge.reconfigure(
             uid=self.config.habitly_uid,
             service_account_path=self.config.habitly_service_account_path,
@@ -1969,9 +2244,19 @@ class PresenceManager:
             effective_data["state"],
         )
 
+    def _should_yield_discord_ipc(self) -> bool:
+        if not self._yield_discord_ipc_when:
+            return False
+        try:
+            return bool(self._yield_discord_ipc_when())
+        except Exception:
+            return False
+
     def _transport_status(self) -> tuple[str, str]:
         if not self.config.discord_rpc_enabled:
             return "paused", "Discord RPC Off (Detector active)"
+        if self._yielded_external_active:
+            return "yielded", "Managed by SmartRPC v2.0.0"
         if self.dry_run:
             return "dry_run", "Dry-Run Mode"
         if self.bridge and self.bridge.is_connected:
@@ -1992,6 +2277,11 @@ class PresenceManager:
                     "habitly_telemetry_enabled": self.config.habitly_telemetry_enabled,
                     "sync_remote_setting": self.config.sync_remote_setting,
                     "habitly_status": self.habitly_bridge.get_status(),
+                    "browser_bridge": {
+                        **self.browser_store.get_status(),
+                        "listening": bool(self.browser_bridge and self.browser_bridge.is_running),
+                        "port": int(self.browser_bridge.port if self.browser_bridge else self.config.browser_bridge_port),
+                    },
                     "sensitive_mode": self.config.sensitive_mode,
                     "transport": transport,
                     "transport_detail": detail,
@@ -2000,6 +2290,9 @@ class PresenceManager:
                     "foreground_exe": meta.get("exe", ""),
                     "foreground_title": meta.get("title", ""),
                     "blocked": meta.get("blocked"),
+                    "yielded_native_discord": bool(meta.get("yielded_native_discord")),
+                    "yielded_to_smartrpc": self._yielded_external_active,
+                    "competing_rpc_process": self._competing_rpc_process,
                     "ignored_exe": meta.get("ignored_exe"),
                     "updates_sent": self.updates_sent,
                     "errors_count": self.errors_count,
@@ -2025,6 +2318,10 @@ class PresenceManager:
 
     async def _initial_connect(self) -> None:
         if self.dry_run or not self.config.enabled:
+            return
+        if self._should_yield_discord_ipc():
+            self._yielded_external_active = True
+            logger.info("Standalone SmartRPC active; yielding Discord Rich Presence while keeping Habitly telemetry live.")
             return
         if self.bridge and await self.bridge.connect():
             logger.info("Connected directly to Vesktop Vencord engine.")
@@ -2071,12 +2368,15 @@ class PresenceManager:
         if need_new_ipc and (
             effective_data["profile"] != self.active_profile or now_mono >= self.next_ipc_attempt
         ):
+            switching_profile = bool(self.ipc and effective_data["profile"] != self.active_profile)
             if self.ipc:
                 try:
                     await self.ipc.clear_activity()
                 except Exception:
                     pass
                 self.ipc.close()
+                if switching_profile:
+                    await asyncio.sleep(0.05)
             self.active_profile = effective_data["profile"]
             self.ipc = DirectDiscordIPC(self.config.client_ids[self.active_profile])
             if await self.ipc.connect():
@@ -2137,14 +2437,47 @@ class PresenceManager:
 
         self._start_remote_sync_listener()
 
+    def _detect_competing_rpc_process(self) -> str | None:
+        now = time.monotonic()
+        if (now - self._last_conflict_check) < 30.0:
+            return self._competing_rpc_process
+        self._last_conflict_check = now
+        found = None
+        try:
+            my_pid = os.getpid()
+            for proc in psutil.process_iter(["pid", "name"]):
+                if proc.info.get("pid") == my_pid:
+                    continue
+                pname = str(proc.info.get("name") or "")
+                low = pname.lower()
+                if low in {"habitlypro.exe", "habitly-pro.exe"} or low.startswith("habitly-pro-"):
+                    found = pname
+                    break
+        except Exception:
+            found = self._competing_rpc_process
+        if found and not self._conflict_warned:
+            self._conflict_warned = True
+            logger.info(
+                "HabitlyPro (%s) detected running alongside SmartRPC v%s; HabitlyPro yields Discord IPC when SmartRPC is active.",
+                found,
+                VERSION,
+            )
+        elif not found:
+            self._conflict_warned = False
+        self._competing_rpc_process = found
+        return found
+
     async def run(self) -> None:
         try:
+            if self.browser_bridge and not self.once:
+                self.browser_bridge.start()
             await self._initial_connect()
             await self._sync_habitly_startup()
             last_tick_mono = time.monotonic()
 
             while not self.stop_event.is_set():
                 self._wake_event.clear()
+                self._detect_competing_rpc_process()
                 now_tick = time.monotonic()
                 dt_sec = min(
                     max(now_tick - last_tick_mono, 0.0),
@@ -2182,13 +2515,50 @@ class PresenceManager:
 
                     # Discord Rich Presence transport (independent of Habitly telemetry)
                     if not self.config.discord_rpc_enabled:
+                        self._yielded_external_active = False
                         if self._was_enabled:
                             logger.info("Show Activity on Discord turned off; clearing Discord activity.")
                             await self._clear_transports()
                             self.last_payload = None
                             self._was_enabled = False
                         self._emit_state(None, start_ts, meta)
+                    elif self._should_yield_discord_ipc():
+                        if not self._yielded_external_active:
+                            logger.info(
+                                "Standalone SmartRPC detected; yielding Discord Rich Presence while keeping Habitly telemetry live."
+                            )
+                            self._yielded_external_active = True
+                        if self.ipc and self.ipc.is_connected:
+                            try:
+                                await self.ipc.clear_activity()
+                            except Exception:
+                                pass
+                            self.ipc.close()
+                            self.ipc = None
+                        if self.bridge and self.bridge.is_connected:
+                            if self.last_payload is not None:
+                                try:
+                                    await self.bridge.clear_activity()
+                                except Exception:
+                                    pass
+                            try:
+                                await self.bridge.close()
+                            except Exception:
+                                pass
+                        self.last_payload = None
+                        self._was_enabled = False
+                        self._emit_state(None, start_ts, meta)
+                    elif effective_data is None:
+                        self._yielded_external_active = False
+                        if self._was_enabled and self.last_payload is not None:
+                            logger.info("Yielding Discord presence to native Discord integration.")
+                            await self._clear_transports()
+                            self.last_payload = None
+                        self._emit_state(None, start_ts, meta)
                     else:
+                        if self._yielded_external_active:
+                            logger.info("Standalone SmartRPC exited; resuming embedded Discord Rich Presence.")
+                            self._yielded_external_active = False
                         if not self._was_enabled:
                             logger.info("Show Activity on Discord resumed.")
                             self._was_enabled = True
@@ -2226,6 +2596,7 @@ class PresenceManager:
                             effective_data["large_image"],
                             effective_data.get("small_image", ""),
                             start_ts,
+                            int(effective_data.get("end_ts") or 0),
                         )
                         now_mono = time.monotonic()
                         heartbeat_due = (now_mono - self.last_push_time) >= self.config.heartbeat_interval
@@ -2253,6 +2624,8 @@ class PresenceManager:
             await self.shutdown()
 
     async def shutdown(self) -> None:
+        if self.browser_bridge:
+            self.browser_bridge.stop()
         self.habitly_bridge.stop_sync_listener()
         try:
             await self.habitly_bridge.flush_async()

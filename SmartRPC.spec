@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for SmartRPC v1.3.0 Standalone Windows Executable."""
+"""PyInstaller spec for SmartRPC v2.0.0 Standalone Windows Executable."""
 
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -13,6 +13,7 @@ hiddenimports = [
     "winsdk.windows.foundation",
     "uiautomation",
     "smartrpc",
+    "smartrpc.browser_bridge",
     "smartrpc.config",
     "smartrpc.core",
     "smartrpc.habitly_auth",
@@ -74,6 +75,7 @@ a = Analysis(
     datas=[
         ("smartrpc/assets/smartrpc.ico", "smartrpc/assets"),
         ("smartrpc/assets/smartrpc.png", "smartrpc/assets"),
+        ("smart_rpc_extension", "smart_rpc_extension"),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -92,7 +94,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="SmartRPC-v1.3.0",
+    name="SmartRPC-v2.0.0",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

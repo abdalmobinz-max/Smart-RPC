@@ -3,6 +3,7 @@
 from collections import deque
 from datetime import datetime
 import os
+import subprocess
 import time
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
@@ -45,7 +46,7 @@ from smartrpc.habitly_auth import (
     sign_in_with_google as _shared_google_signin,
 )
 from smartrpc.habitly_bridge import HabitlyTelemetryBridge, has_valid_habitly_session
-from smartrpc.paths import get_app_data_dir, get_asset_path
+from smartrpc.paths import get_app_data_dir, get_asset_path, resolve_extension_dir
 from smartrpc.startup import create_windows_shortcuts, set_startup_enabled
 from smartrpc.ui.theme import DARK_QSS, ToggleSwitch
 from smartrpc.ui.worker import EngineWorker, ShowWindowWatcher
@@ -472,6 +473,21 @@ class MainWindow(QMainWindow):
         self._habitly_setup_btn.clicked.connect(self._on_habitly_google_signin)
         ic_layout.addWidget(self._fg_lbl)
         ic_layout.addWidget(self._stats_lbl)
+
+        ext_row = QHBoxLayout()
+        ext_row.setSpacing(8)
+        self._install_ext_btn = QPushButton("Install Browser Extension")
+        self._install_ext_btn.setObjectName("PrimaryBtn")
+        self._install_ext_btn.setCursor(Qt.PointingHandCursor)
+        self._install_ext_btn.clicked.connect(self._on_install_browser_extension)
+        self._open_ext_folder_btn = QPushButton("Open Extension Folder")
+        self._open_ext_folder_btn.setCursor(Qt.PointingHandCursor)
+        self._open_ext_folder_btn.clicked.connect(self._on_open_extension_folder)
+        ext_row.addWidget(self._install_ext_btn)
+        ext_row.addWidget(self._open_ext_folder_btn)
+        ext_row.addStretch()
+        ic_layout.addLayout(ext_row)
+
         ic_layout.addWidget(self._habitly_telemetry_lbl)
         ic_layout.addWidget(self._habitly_setup_btn, alignment=Qt.AlignLeft)
         layout.addWidget(info_card)
@@ -1224,6 +1240,119 @@ class MainWindow(QMainWindow):
         self._refresh_habitly_setup_prompt()
         self.worker.refresh()
 
+    def _find_chromium_browser(self) -> tuple[str | None, str]:
+        """Return (executable_path, extensions_url) for Brave, Chrome, or Edge."""
+        candidates = [
+            ("brave.exe", "brave://extensions", [
+                os.path.join(os.environ.get("PROGRAMFILES", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            ]),
+            ("chrome.exe", "chrome://extensions", [
+                os.path.join(os.environ.get("PROGRAMFILES", ""), "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+            ]),
+            ("msedge.exe", "edge://extensions", [
+                os.path.join(os.environ.get("PROGRAMFILES(X86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(os.environ.get("PROGRAMFILES", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
+            ]),
+        ]
+        # Prefer Windows default browser if it's Chromium-based
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            ) as k:
+                prog_id, _ = winreg.QueryValueEx(k, "ProgId")
+                pid_l = str(prog_id or "").lower()
+                if "chrome" in pid_l:
+                    candidates.insert(0, candidates.pop(1))
+                elif "edge" in pid_l:
+                    candidates.insert(0, candidates.pop(2))
+        except Exception:
+            pass
+
+        for exe_name, ext_url, paths in candidates:
+            for p in paths:
+                if p and os.path.isfile(p):
+                    return p, ext_url
+            try:
+                import winreg
+
+                for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}") as ak:
+                            val, _ = winreg.QueryValueEx(ak, None)
+                            if val and os.path.isfile(str(val).strip('"')):
+                                return str(val).strip('"'), ext_url
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+        return None, "brave://extensions"
+
+    def _on_open_extension_folder(self) -> None:
+        ext_dir = resolve_extension_dir()
+        if not os.path.isdir(ext_dir):
+            QMessageBox.warning(self, APP_NAME, f"Extension folder not found:\n{ext_dir}")
+            return
+        try:
+            os.startfile(ext_dir)
+        except Exception:
+            subprocess.Popen(["explorer.exe", ext_dir])
+
+    def _on_install_browser_extension(self) -> None:
+        ext_dir = resolve_extension_dir()
+        if not os.path.isfile(os.path.join(ext_dir, "manifest.json")):
+            QMessageBox.warning(
+                self,
+                APP_NAME,
+                f"Extension files not found in:\n{ext_dir}\n\nPlease reinstall SmartRPC Setup or extract smart_rpc_extension.",
+            )
+            return
+
+        QApplication.clipboard().setText(ext_dir)
+        browser_exe, ext_url = self._find_chromium_browser()
+        opened_browser = False
+        if browser_exe:
+            try:
+                subprocess.Popen([browser_exe, ext_url])
+                opened_browser = True
+            except Exception:
+                opened_browser = False
+
+        note_hdr = (
+            f"Opened {ext_url} — path copied to clipboard!"
+            if opened_browser
+            else f"Path copied to clipboard! Open {ext_url} in Brave/Chrome:"
+        )
+        msg_text = (
+            f"{note_hdr}\n\n"
+            f"{ext_dir}\n\n"
+            "1. Turn ON Developer mode (top-right)\n"
+            "2. Click Load unpacked (top-left)\n"
+            "3. Paste the path & select the folder"
+        )
+
+        # Show non-blocking tray toast + non-modal guide window
+        self._tray.showMessage(
+            f"{APP_NAME} — Extension Path Copied",
+            "1. Turn ON Developer mode  2. Click Load unpacked  3. Paste path & select folder",
+            QSystemTrayIcon.Information,
+            6000,
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle(f"{APP_NAME} — Install Browser Extension")
+        box.setText(msg_text)
+        box.setStandardButtons(QMessageBox.Ok)
+        box.setModal(False)
+        self._ext_guide_box = box
+        box.show()
+
     def _open_habitly_setup_tab(self) -> None:
         self._switch_page(3)
         self._habitly_google_btn.setFocus()
@@ -1594,8 +1723,13 @@ class MainWindow(QMainWindow):
         self._fg_lbl.setText(f"Foreground: {fg_exe} — {fg_title}{suffix}")
 
         uptime = int(state.get("uptime_sec", 0))
+        bb = state.get("browser_bridge") or {}
+        if bb.get("listening"):
+            bb_state = f"Ext Active ({bb.get('domain')})" if bb.get("connected") else f"Listening :{bb.get('port', 6465)}"
+        else:
+            bb_state = "Off"
         self._stats_lbl.setText(
-            f"Transport: {detail}  •  Updates sent: {state.get('updates_sent', 0)}  •  Uptime: {uptime}s"
+            f"Transport: {detail}  •  Browser Bridge: {bb_state}  •  Updates sent: {state.get('updates_sent', 0)}  •  Uptime: {uptime}s"
         )
 
         hab = state.get("habitly_status") or {}
@@ -1646,11 +1780,18 @@ class MainWindow(QMainWindow):
 
         act = state.get("activity")
         if not act:
-            self._rpc_verb_lbl.setText("DISCORD RPC OFF")
-            self._rpc_app_lbl.setText("Show Activity on Discord is off")
-            self._rpc_details_lbl.setText(
-                "Detector loop remains active for Habitly telemetry. Toggle Discord ON to resume."
-            )
+            if not state.get("discord_rpc_enabled", True):
+                self._rpc_verb_lbl.setText("DISCORD RPC OFF")
+                self._rpc_app_lbl.setText("Show Activity on Discord is off")
+                self._rpc_details_lbl.setText(
+                    "Detector loop remains active for Habitly telemetry. Toggle Discord ON to resume."
+                )
+            else:
+                self._rpc_verb_lbl.setText("NATIVE DISCORD")
+                self._rpc_app_lbl.setText("Yielded to Discord Native Activity")
+                self._rpc_details_lbl.setText(
+                    "Discord handles Spotify, Crunchyroll, Plex, and native games directly without duplicate cards."
+                )
             self._rpc_state_lbl.setText("—")
             self._rpc_elapsed_lbl.setText("00:00 elapsed")
             self._large_icon_lbl.setPixmap(_rounded_pixmap(self._app_icon.pixmap(72, 72), 72, 12))
@@ -1683,13 +1824,19 @@ class MainWindow(QMainWindow):
         if not act:
             return
         start_ts = int(self._latest_state.get("start_ts", time.time()))
+        end_ts = int(act.get("end_ts") or 0)
         elapsed = max(0, int(time.time()) - start_ts)
-        hrs, rem = divmod(elapsed, 3600)
-        mins, secs = divmod(rem, 60)
-        if hrs > 0:
-            self._rpc_elapsed_lbl.setText(f"{hrs:02d}:{mins:02d}:{secs:02d} elapsed")
+
+        def _fmt(sec: int) -> str:
+            h, rem = divmod(max(0, sec), 3600)
+            m, s = divmod(rem, 60)
+            return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+        if end_ts > start_ts:
+            total = end_ts - start_ts
+            self._rpc_elapsed_lbl.setText(f"{_fmt(min(elapsed, total))} / {_fmt(total)}")
         else:
-            self._rpc_elapsed_lbl.setText(f"{mins:02d}:{secs:02d} elapsed")
+            self._rpc_elapsed_lbl.setText(f"{_fmt(elapsed)} elapsed")
 
     def _apply_remote_image(self, url: str, target_lbl: QLabel, size: int, radius: int) -> None:
         if not url:

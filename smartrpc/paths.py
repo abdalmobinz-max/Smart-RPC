@@ -31,6 +31,38 @@ def get_asset_path(*parts: str) -> str:
     return os.path.join(get_bundle_dir(), "smartrpc", "assets", *parts)
 
 
+def resolve_extension_dir() -> str:
+    """Return a persistent directory containing smart_rpc_extension/manifest.json.
+
+    Checks beside the installed executable ({app}\\smart_rpc_extension) first,
+    then repo source root, and finally syncs from PyInstaller _MEIPASS into
+    %APPDATA%\\SmartRPC\\smart_rpc_extension so portable EXEs also have a
+    permanent folder path to load unpacked in Chromium browsers.
+    """
+    candidates = [
+        os.path.join(get_exe_dir(), "smart_rpc_extension"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "smart_rpc_extension"),
+    ]
+    for cand in candidates:
+        if os.path.isfile(os.path.join(cand, "manifest.json")):
+            return os.path.abspath(cand)
+
+    bundled = os.path.join(get_bundle_dir(), "smart_rpc_extension")
+    target = os.path.join(get_app_data_dir(), "smart_rpc_extension")
+    if os.path.isfile(os.path.join(bundled, "manifest.json")):
+        try:
+            os.makedirs(target, exist_ok=True)
+            for fn in os.listdir(bundled):
+                src = os.path.join(bundled, fn)
+                dst = os.path.join(target, fn)
+                if os.path.isfile(src):
+                    shutil.copy2(src, dst)
+            return os.path.abspath(target)
+        except OSError:
+            return os.path.abspath(bundled)
+    return os.path.abspath(candidates[0])
+
+
 def get_app_data_dir() -> str:
     """Return writable per-user AppData directory for config, cache, and logs."""
     exe_dir = get_exe_dir()

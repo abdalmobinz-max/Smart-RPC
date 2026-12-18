@@ -94,6 +94,9 @@ class AppConfig:
     native_game_cache_ttl: float = 5.0
     vencord_port: int = 9222
     enable_vencord: bool = True
+    enable_browser_bridge: bool = True
+    browser_bridge_port: int = 6465
+    browser_bridge_ttl: float = 25.0
     ignore_discord_focus: bool = False
     icon_cache_file: str = ""
     native_rpc_apps: list[str] = field(default_factory=lambda: list(DEFAULT_NATIVE_RPC_APPS))

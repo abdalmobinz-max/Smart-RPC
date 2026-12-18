@@ -2,12 +2,12 @@
 [Setup]
 AppId={{8D6B4F7A-91C2-4D3E-A57B-3F81290C11E4}
 AppName=SmartRPC
-AppVersion=1.3.0
+AppVersion=2.0.0
 AppPublisher=Project Luna
 DefaultDirName={localappdata}\Programs\SmartRPC
 DefaultGroupName=SmartRPC
-OutputDir=..\release\v1.3.0
-OutputBaseFilename=SmartRPC-v1.3.0-Setup
+OutputDir=..\release\v2.0.0
+OutputBaseFilename=SmartRPC-v2.0.0-Setup
 SetupIconFile=..\smartrpc\assets\smartrpc.ico
 UninstallDisplayIcon={app}\SmartRPC.exe
 Compression=lzma2/max
@@ -23,7 +23,8 @@ CloseApplications=yes
 AppMutex=Global\SmartRPC_SingleInstance_Mutex,Global\SmartRPC_ProjectLuna_v2_Mutex
 
 [Files]
-Source: "..\release\v1.3.0\SmartRPC-v1.3.0.exe"; DestDir: "{app}"; DestName: "SmartRPC.exe"; Flags: ignoreversion
+Source: "..\release\v2.0.0\SmartRPC-v2.0.0.exe"; DestDir: "{app}"; DestName: "SmartRPC.exe"; Flags: ignoreversion
+Source: "..\smart_rpc_extension\*"; DestDir: "{app}\smart_rpc_extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\SmartRPC"; Filename: "{app}\SmartRPC.exe"

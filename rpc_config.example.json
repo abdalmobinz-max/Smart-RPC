@@ -13,6 +13,8 @@
   "show_blocked_notifications": true,
   "enable_vencord": true,
   "vencord_port": 9222,
+  "enable_browser_bridge": true,
+  "browser_bridge_port": 6465,
   "poll_interval": 1.5,
   "heartbeat_interval": 30.0
 }
