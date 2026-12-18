@@ -5,10 +5,11 @@ from datetime import datetime
 import os
 import time
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -37,7 +38,13 @@ from PySide6.QtWidgets import (
 from smartrpc import APP_DISPLAY_NAME, APP_NAME, VERSION
 from smartrpc.config import AppConfig, DEFAULT_BLACKLIST_KEYWORDS
 from smartrpc.core import EXE_ICON_SLUGS, PresenceManager, run_self_test
-from smartrpc.habitly_bridge import HabitlyTelemetryBridge
+from smartrpc.habitly_auth import (
+    clear_shared_session,
+    get_session_mtime,
+    load_shared_session,
+    sign_in_with_google as _shared_google_signin,
+)
+from smartrpc.habitly_bridge import HabitlyTelemetryBridge, has_valid_habitly_session
 from smartrpc.paths import get_app_data_dir, get_asset_path
 from smartrpc.startup import create_windows_shortcuts, set_startup_enabled
 from smartrpc.ui.theme import DARK_QSS, ToggleSwitch
@@ -65,6 +72,19 @@ def _rounded_pixmap(src: QPixmap, size: int, radius: int, pad: int = 2) -> QPixm
     return out
 
 
+class _GoogleAuthThread(QThread):
+    """Runs Firebase Google OAuth callback flow off the UI thread."""
+
+    finished_auth = Signal(object, str)
+
+    def run(self) -> None:
+        try:
+            sess = _shared_google_signin(app_label="SmartRPC")
+            self.finished_auth.emit(sess, "")
+        except Exception as exc:
+            self.finished_auth.emit(None, str(exc))
+
+
 class MainWindow(QMainWindow):
     """SmartRPC Desktop Window + System Tray Controller."""
 
@@ -76,6 +96,14 @@ class MainWindow(QMainWindow):
         self.dry_run = dry_run
         self._quitting = False
         self._tray_hint_shown = False
+        self._google_thread: _GoogleAuthThread | None = None
+        self._session_mtime: float = get_session_mtime()
+
+        # Auto-link UID from common Habitly Ecosystem Google session on launch
+        shared_sess = load_shared_session()
+        if shared_sess and shared_sess.get("uid") and not (self.config.habitly_uid or "").strip():
+            self.config.habitly_uid = str(shared_sess["uid"]).strip()
+            self.config.save()
 
         self._latest_state: dict = {}
         self._blocked_history: deque[dict] = deque(maxlen=50)
@@ -121,6 +149,10 @@ class MainWindow(QMainWindow):
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.timeout.connect(self._tick_elapsed_timer)
         self._elapsed_timer.start(1000)
+
+        self._auth_watch_timer = QTimer(self)
+        self._auth_watch_timer.timeout.connect(self._poll_shared_auth)
+        self._auth_watch_timer.start(2500)
 
         self._refresh_apps_list()
         self._refresh_privacy_lists()
@@ -194,6 +226,11 @@ class MainWindow(QMainWindow):
         self._sb_pill.setObjectName("StatusPill")
         self._sb_pill.setAlignment(Qt.AlignCenter)
         sb_st_layout.addWidget(self._sb_pill)
+
+        self._sb_hab_pill = QLabel("Habitly • Syncing")
+        self._sb_hab_pill.setObjectName("StatusPill")
+        self._sb_hab_pill.setAlignment(Qt.AlignCenter)
+        sb_st_layout.addWidget(self._sb_hab_pill)
 
         sb_toggle_row = QHBoxLayout()
         sb_toggle_row.setSpacing(8)
@@ -428,11 +465,11 @@ class MainWindow(QMainWindow):
         self._habitly_telemetry_lbl = QLabel("Habitly Telemetry: Checking configuration…")
         self._habitly_telemetry_lbl.setObjectName("MutedText")
         self._habitly_telemetry_lbl.setWordWrap(True)
-        self._habitly_setup_btn = QPushButton("Setup Habitly UID & Service Account JSON →")
+        self._habitly_setup_btn = QPushButton("Continue with Google to Sync →")
         self._habitly_setup_btn.setObjectName("PrimaryBtn")
         self._habitly_setup_btn.setCursor(Qt.PointingHandCursor)
         self._habitly_setup_btn.setVisible(False)
-        self._habitly_setup_btn.clicked.connect(self._open_habitly_setup_tab)
+        self._habitly_setup_btn.clicked.connect(self._on_habitly_google_signin)
         ic_layout.addWidget(self._fg_lbl)
         ic_layout.addWidget(self._stats_lbl)
         ic_layout.addWidget(self._habitly_telemetry_lbl)
@@ -739,12 +776,15 @@ class MainWindow(QMainWindow):
         grid_row = QHBoxLayout()
         grid_row.setSpacing(12)
         self._spin_vencord_port = QSpinBox()
+        self._spin_vencord_port.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self._spin_vencord_port.setRange(1024, 65535)
         self._spin_poll = QDoubleSpinBox()
+        self._spin_poll.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self._spin_poll.setRange(0.5, 30.0)
         self._spin_poll.setSingleStep(0.5)
         self._spin_poll.setSuffix(" s")
         self._spin_heartbeat = QDoubleSpinBox()
+        self._spin_heartbeat.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self._spin_heartbeat.setRange(5.0, 300.0)
         self._spin_heartbeat.setSingleStep(5.0)
         self._spin_heartbeat.setSuffix(" s")
@@ -813,26 +853,72 @@ class MainWindow(QMainWindow):
             )
         )
 
+        # Shared Habitly Ecosystem Google Account Row
+        auth_box = QFrame()
+        auth_box.setStyleSheet(
+            "background-color: #1a1b1f; border: 1px solid #35373e; border-radius: 10px;"
+        )
+        auth_lay = QVBoxLayout(auth_box)
+        auth_lay.setContentsMargins(12, 10, 12, 10)
+        auth_lay.setSpacing(8)
+        self._habitly_auth_status_lbl = QLabel(
+            "Not signed in — sign in once with Google to connect both SmartRPC and Habitly Pro automatically."
+        )
+        self._habitly_auth_status_lbl.setObjectName("MutedText")
+        self._habitly_auth_status_lbl.setWordWrap(True)
+        auth_lay.addWidget(self._habitly_auth_status_lbl)
+
+        auth_btn_row = QHBoxLayout()
+        auth_btn_row.setSpacing(8)
+        self._habitly_google_btn = QPushButton("Continue with Google")
+        self._habitly_google_btn.setObjectName("PrimaryBtn")
+        self._habitly_google_btn.setCursor(Qt.PointingHandCursor)
+        self._habitly_google_btn.clicked.connect(self._on_habitly_google_signin)
+        self._habitly_signout_btn = QPushButton("Sign out")
+        self._habitly_signout_btn.setCursor(Qt.PointingHandCursor)
+        self._habitly_signout_btn.clicked.connect(self._on_habitly_google_logout)
+        self._habitly_signout_btn.setVisible(False)
+        auth_btn_row.addWidget(self._habitly_google_btn)
+        auth_btn_row.addWidget(self._habitly_signout_btn)
+        auth_btn_row.addStretch()
+        auth_lay.addLayout(auth_btn_row)
+        hab_layout.addWidget(auth_box)
+
+        self._hab_adv_btn = QPushButton("▸ Advanced: Manual UID / Service Account")
+        self._hab_adv_btn.setFlat(True)
+        self._hab_adv_btn.setCursor(Qt.PointingHandCursor)
+        self._hab_adv_btn.setStyleSheet("color: #949ba4; text-align: left; font-size: 12px; padding: 2px 0;")
+        self._hab_adv_btn.clicked.connect(self._toggle_hab_advanced)
+        hab_layout.addWidget(self._hab_adv_btn, alignment=Qt.AlignLeft)
+
+        self._hab_adv_box = QWidget()
+        self._hab_adv_box.setVisible(False)
+        adv_lay = QVBoxLayout(self._hab_adv_box)
+        adv_lay.setContentsMargins(0, 4, 0, 4)
+        adv_lay.setSpacing(8)
+
         uid_row = QHBoxLayout()
         uid_row.addWidget(QLabel("Habitly User UID:"))
         self._habitly_uid_edit = QLineEdit()
-        self._habitly_uid_edit.setPlaceholderText("Paste your Firebase UID from Habitly Settings")
+        self._habitly_uid_edit.setPlaceholderText("Auto-filled when signed in with Google")
         uid_row.addWidget(self._habitly_uid_edit, stretch=1)
-        hab_layout.addLayout(uid_row)
+        adv_lay.addLayout(uid_row)
 
         sa_row = QHBoxLayout()
-        sa_row.addWidget(QLabel("Service Account JSON:"))
+        sa_row.addWidget(QLabel("Service Account JSON (optional):"))
         self._habitly_sa_edit = QLineEdit()
-        self._habitly_sa_edit.setPlaceholderText("habitly-service-account.json")
+        self._habitly_sa_edit.setPlaceholderText("Optional headless service account JSON")
         browse_sa_btn = QPushButton("Browse...")
         browse_sa_btn.clicked.connect(self._on_browse_service_account)
         sa_row.addWidget(self._habitly_sa_edit, stretch=1)
         sa_row.addWidget(browse_sa_btn)
-        hab_layout.addLayout(sa_row)
+        adv_lay.addLayout(sa_row)
+        hab_layout.addWidget(self._hab_adv_box)
 
         hab_btn_row = QHBoxLayout()
         hab_btn_row.addWidget(QLabel("Flush Interval:"))
         self._spin_habitly_flush = QDoubleSpinBox()
+        self._spin_habitly_flush.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self._spin_habitly_flush.setRange(15.0, 1800.0)
         self._spin_habitly_flush.setSingleStep(30.0)
         self._spin_habitly_flush.setSuffix(" s")
@@ -1013,6 +1099,7 @@ class MainWindow(QMainWindow):
         self._habitly_uid_edit.setText(self.config.habitly_uid)
         self._habitly_sa_edit.setText(self.config.habitly_service_account_path)
         self._spin_habitly_flush.setValue(float(self.config.habitly_flush_interval))
+        self._refresh_google_auth_card()
 
     def _on_toggle_rpc(self, checked: bool) -> None:
         self.config.discord_rpc_enabled = bool(checked)
@@ -1023,6 +1110,13 @@ class MainWindow(QMainWindow):
     def _on_toggle_habitly(self, checked: bool) -> None:
         self.config.habitly_telemetry_enabled = bool(checked)
         self.config.save()
+        if not checked:
+            self._sb_hab_pill.setText("Telemetry Disconnected")
+            self._sb_hab_pill.setStyleSheet(
+                "background-color: #3b2326; color: #f23f43; border: 1px solid #f23f43;"
+            )
+            self._habitly_telemetry_lbl.setText("Telemetry disconnected — sync to Habitly is paused.")
+            self._habitly_telemetry_lbl.setStyleSheet("color: #f23f43; font-weight: 700;")
         self._sync_controls_from_config()
         self.worker.push_habitly_sync(bool(checked))
         self.worker.refresh()
@@ -1047,9 +1141,92 @@ class MainWindow(QMainWindow):
         if path:
             self._habitly_sa_edit.setText(path)
 
+    def _toggle_hab_advanced(self) -> None:
+        vis = not self._hab_adv_box.isVisible()
+        self._hab_adv_box.setVisible(vis)
+        self._hab_adv_btn.setText(
+            ("▾ " if vis else "▸ ") + "Advanced: Manual UID / Service Account"
+        )
+
+    def _refresh_google_auth_card(self) -> None:
+        sess = load_shared_session()
+        if sess and sess.get("uid"):
+            name = sess.get("displayName") or sess.get("email") or "Habitly User"
+            email = sess.get("email") or ""
+            suffix = f" ({email})" if email and email not in str(name) else ""
+            self._habitly_auth_status_lbl.setStyleSheet("color: #23a55a; font-weight: 600;")
+            self._habitly_auth_status_lbl.setText(
+                f"Signed in with Google as {name}{suffix} — linked across SmartRPC & Habitly Pro."
+            )
+            self._habitly_google_btn.setText("Switch Google Account")
+            self._habitly_signout_btn.setVisible(True)
+        else:
+            self._habitly_auth_status_lbl.setStyleSheet("color: #949ba4;")
+            self._habitly_auth_status_lbl.setText(
+                "Not signed in — sign in once with Google to connect SmartRPC & Habitly Pro automatically."
+            )
+            self._habitly_google_btn.setText("Continue with Google")
+            self._habitly_signout_btn.setVisible(False)
+
+    def _on_habitly_google_signin(self) -> None:
+        if self._google_thread is not None and self._google_thread.isRunning():
+            return
+        self._habitly_google_btn.setEnabled(False)
+        self._habitly_google_btn.setText("Waiting for Google…")
+        self._habitly_telemetry_lbl.setText("Habitly Telemetry: Complete Google sign-in in your browser…")
+        t = _GoogleAuthThread()
+        t.finished_auth.connect(self._on_habitly_google_done)
+        self._google_thread = t
+        t.start()
+
+    def _on_habitly_google_done(self, sess, err: str) -> None:
+        self._habitly_google_btn.setEnabled(True)
+        if not sess:
+            self._refresh_google_auth_card()
+            self._refresh_habitly_setup_prompt()
+            QMessageBox.warning(self, APP_NAME, f"Google sign-in failed:\n{err}")
+            return
+        self._session_mtime = get_session_mtime()
+        self.config.habitly_uid = str(sess["uid"]).strip()
+        self.config.save()
+        self._sync_controls_from_config()
+        self._refresh_habitly_setup_prompt()
+        self.worker.refresh()
+        if self.config.habitly_telemetry_enabled:
+            self.worker.push_habitly_sync(True)
+        name = sess.get("displayName") or sess.get("email") or "Google user"
+        QMessageBox.information(
+            self,
+            APP_NAME,
+            f"Signed in with Google as {name}.\nSmartRPC & Habitly Pro are now connected!",
+        )
+
+    def _on_habitly_google_logout(self) -> None:
+        clear_shared_session()
+        self._session_mtime = get_session_mtime()
+        self.config.habitly_uid = ""
+        self.config.save()
+        self._sync_controls_from_config()
+        self._refresh_habitly_setup_prompt()
+        self.worker.refresh()
+
+    def _poll_shared_auth(self) -> None:
+        cur_mtime = get_session_mtime()
+        if cur_mtime == self._session_mtime:
+            return
+        self._session_mtime = cur_mtime
+        sess = load_shared_session()
+        new_uid = str(sess.get("uid") or "").strip() if sess else ""
+        if new_uid != (self.config.habitly_uid or "").strip():
+            self.config.habitly_uid = new_uid
+            self.config.save()
+        self._sync_controls_from_config()
+        self._refresh_habitly_setup_prompt()
+        self.worker.refresh()
+
     def _open_habitly_setup_tab(self) -> None:
         self._switch_page(3)
-        self._habitly_uid_edit.setFocus()
+        self._habitly_google_btn.setFocus()
 
     def _refresh_habitly_setup_prompt(self) -> None:
         uid = (self.config.habitly_uid or "").strip()
@@ -1057,22 +1234,27 @@ class MainWindow(QMainWindow):
             self.config.habitly_service_account_path
         )
         sa_exists = bool(sa_path and os.path.exists(sa_path))
+        sess_ok, sess_uid = has_valid_habitly_session(uid)
+        effective_uid = uid or sess_uid
         if not self.config.habitly_telemetry_enabled:
-            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Paused by user")
+            self._habitly_telemetry_lbl.setText("Telemetry disconnected — sync to Habitly is paused.")
             self._habitly_setup_btn.setVisible(False)
-        elif not uid or not sa_exists:
-            missing = []
-            if not uid:
-                missing.append("Firebase User UID")
-            if not sa_exists:
-                missing.append("habitly-service-account.json")
+        elif sa_exists and effective_uid:
+            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Connecting to Firestore…")
+            self._habitly_setup_btn.setVisible(False)
+        elif sess_ok and effective_uid:
+            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Connecting via shared Google account…")
+            self._habitly_setup_btn.setVisible(False)
+        elif uid and sess_uid and uid != sess_uid:
             self._habitly_telemetry_lbl.setText(
-                f"Habitly Telemetry: Setup required ({' & '.join(missing)} missing in {get_app_data_dir()})"
+                f"Habitly Telemetry: Signed in as another Google account — click Continue with Google to align."
             )
             self._habitly_setup_btn.setVisible(True)
         else:
-            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Connecting to Firestore…")
-            self._habitly_setup_btn.setVisible(False)
+            self._habitly_telemetry_lbl.setText(
+                "Habitly Telemetry: Sign in with Google to link SmartRPC & Habitly Pro automatically."
+            )
+            self._habitly_setup_btn.setVisible(True)
 
     def _on_save_habitly_settings(self) -> None:
         self.config.habitly_uid = self._habitly_uid_edit.text().strip()
@@ -1418,11 +1600,24 @@ class MainWindow(QMainWindow):
 
         hab = state.get("habitly_status") or {}
         if not state.get("habitly_telemetry_enabled", True):
-            self._habitly_telemetry_lbl.setText("Habitly Telemetry: Paused by user")
+            self._sb_hab_pill.setText("Telemetry Disconnected")
+            self._sb_hab_pill.setStyleSheet(
+                "background-color: #3b2326; color: #f23f43; border: 1px solid #f23f43;"
+            )
+            self._habitly_telemetry_lbl.setText("Telemetry disconnected — sync to Habitly is paused.")
+            self._habitly_telemetry_lbl.setStyleSheet("color: #f23f43; font-weight: 700;")
             self._habitly_setup_btn.setVisible(False)
         elif not hab.get("configured"):
+            self._sb_hab_pill.setText("Telemetry • Setup Needed")
+            self._sb_hab_pill.setStyleSheet(
+                "background-color: #3a311c; color: #f0b232; border: 1px solid #f0b232;"
+            )
+            self._habitly_telemetry_lbl.setStyleSheet("color: #949ba4;")
+            err_msg = hab.get("last_error")
             self._habitly_telemetry_lbl.setText(
-                f"Habitly Telemetry: Setup required — add Firebase UID & habitly-service-account.json in Settings"
+                f"Habitly Telemetry: {err_msg}"
+                if err_msg
+                else "Habitly Telemetry: Sign in with Google to connect SmartRPC & Habitly Pro"
             )
             self._habitly_setup_btn.setVisible(True)
         else:
@@ -1430,6 +1625,17 @@ class MainWindow(QMainWindow):
             mins = hab.get("buffered_minutes") or {}
             last_flush = hab.get("last_flush") or "live"
             conn_lbl = "Connected" if hab.get("connected") else "Connecting…"
+            if hab.get("connected"):
+                self._sb_hab_pill.setText("Habitly • Live Synced")
+                self._sb_hab_pill.setStyleSheet(
+                    "background-color: #1c3b2a; color: #23a55a; border: 1px solid #23a55a;"
+                )
+            else:
+                self._sb_hab_pill.setText("Habitly • Connecting…")
+                self._sb_hab_pill.setStyleSheet(
+                    "background-color: #3a311c; color: #f0b232; border: 1px solid #f0b232;"
+                )
+            self._habitly_telemetry_lbl.setStyleSheet("color: #949ba4;")
             err = f"  •  Error: {hab['last_error']}" if hab.get("last_error") else ""
             self._habitly_telemetry_lbl.setText(
                 f"Habitly Telemetry: {conn_lbl} ({hab.get('backend')})  •  "

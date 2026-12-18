@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -124,6 +125,7 @@ class TestHabitlyBridge(unittest.TestCase):
                 service_account_path="",
                 flush_interval=30.0,
                 history_file=os.path.join(tmp, "unconfigured_history.json"),
+                session_file=os.path.join(tmp, "missing_session.json"),
             )
             self.assertFalse(unconfigured.is_configured)
             unconfigured.record_activity(
@@ -202,10 +204,84 @@ class TestHabitlyBridge(unittest.TestCase):
                 uid="user-123",
                 service_account_path=sa_path,
                 history_file=history_path,
+                session_file=os.path.join(tmp, "missing_session.json"),
             )
             reloaded_daily = reloaded.get_daily_snapshot()
             self.assertAlmostEqual(reloaded_daily["gamingMinutes"], 45.5)
             self.assertAlmostEqual(reloaded_daily["focusMinutes"], 65.0)
+
+    def test_google_session_fallback_without_service_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_path = os.path.join(tmp, "session.json")
+            missing_sa = os.path.join(tmp, "habitly-service-account.json")
+
+            # Initially no session.json -> unconfigured
+            bridge = HabitlyTelemetryBridge(
+                uid="google-uid-42",
+                service_account_path=missing_sa,
+                history_file=os.path.join(tmp, "history.json"),
+                session_file=sess_path,
+            )
+            self.assertFalse(bridge.is_configured)
+
+            # Once Habitly Pro writes Google session.json, reconfigure auto-connects without SA file
+            with open(sess_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "uid": "google-uid-42",
+                        "idToken": "id-tok-abc",
+                        "refreshToken": "ref-tok-xyz",
+                        "expiresAt": time.time() + 3600,
+                        "authMode": "google",
+                    },
+                    f,
+                )
+            bridge.reconfigure("google-uid-42", missing_sa)
+            self.assertTrue(bridge.is_configured)
+            self.assertEqual(bridge._backend, "habitly-google-oauth")
+            self.assertEqual(bridge._get_rest_token(), "id-tok-abc")
+
+            # Auto-detects UID too even when rpc_config uid is blank
+            auto_uid_bridge = HabitlyTelemetryBridge(
+                uid="",
+                service_account_path=missing_sa,
+                history_file=os.path.join(tmp, "history2.json"),
+                session_file=sess_path,
+            )
+            self.assertTrue(auto_uid_bridge.is_configured)
+            self.assertEqual(auto_uid_bridge.uid, "google-uid-42")
+            auto_uid_bridge.reconfigure("", missing_sa)
+            self.assertTrue(auto_uid_bridge.is_configured)
+
+    def test_shared_ecosystem_session_save_load_clear(self):
+        from smartrpc.habitly_auth import (
+            clear_shared_session,
+            get_legacy_session_path,
+            get_shared_session_path,
+            load_shared_session,
+            save_shared_session,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"APPDATA": tmp}):
+                save_shared_session(
+                    {
+                        "uid": "eco-uid-99",
+                        "email": "user@example.com",
+                        "displayName": "Eco User",
+                        "idToken": "tok-eco",
+                        "refreshToken": "ref-eco",
+                        "expiresAt": time.time() + 3600,
+                    }
+                )
+                self.assertTrue(os.path.exists(get_shared_session_path()))
+                self.assertTrue(os.path.exists(get_legacy_session_path()))
+                loaded = load_shared_session()
+                self.assertEqual(loaded["uid"], "eco-uid-99")
+                clear_shared_session()
+                self.assertEqual(load_shared_session(), {})
+                self.assertFalse(os.path.exists(get_shared_session_path()))
+                self.assertFalse(os.path.exists(get_legacy_session_path()))
 
 
 if __name__ == "__main__":

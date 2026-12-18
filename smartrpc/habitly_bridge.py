@@ -20,6 +20,13 @@ import urllib.request
 import weakref
 
 from smartrpc import APP_NAME
+from smartrpc.habitly_auth import (
+    HABITLY_FIREBASE_PROJECT_ID,
+    HABITLY_FIREBASE_WEB_API_KEY,
+    get_shared_session_path,
+    load_shared_session,
+    refresh_session_token,
+)
 from smartrpc.paths import get_app_data_dir, get_exe_dir, is_frozen
 
 logger = logging.getLogger(APP_NAME)
@@ -304,6 +311,23 @@ def _sign_rs256(signing_input: bytes, pem_key: str) -> bytes:
         return _sign_rs256_pure_python(signing_input, pem_key)
 
 
+def resolve_habitly_session_path(session_file: str | None = None) -> str:
+    """Return path to the common Habitly Ecosystem Google OAuth session.json."""
+    return get_shared_session_path(session_file)
+
+
+def has_valid_habitly_session(uid: str = "", session_file: str | None = None) -> tuple[bool, str]:
+    """Check whether Habitly Ecosystem has an active shared Google OAuth session."""
+    data = load_shared_session(session_file)
+    if not data:
+        return False, ""
+    sess_uid = str(data.get("uid") or "").strip()
+    clean_uid = (uid or "").strip()
+    if clean_uid and clean_uid != sess_uid:
+        return False, sess_uid
+    return True, sess_uid
+
+
 # ---------------------------------------------------------------------------
 # Habitly Telemetry Bridge
 # ---------------------------------------------------------------------------
@@ -320,12 +344,14 @@ class HabitlyTelemetryBridge:
         flush_interval: float = 30.0,
         sync_poll_interval: float = 30.0,
         history_file: str | None = None,
+        session_file: str | None = None,
     ):
         self.uid = (uid or "").strip()
         self.service_account_path = (service_account_path or "").strip()
         self.flush_interval = max(10.0, float(flush_interval or 30.0))
         self.sync_poll_interval = max(10.0, float(sync_poll_interval or 30.0))
         self.history_file = history_file or os.path.join(get_app_data_dir(), "telemetry_history.json")
+        self.session_file = session_file
 
         self._lock = threading.Lock()
         self._current_date = datetime.now().strftime("%Y-%m-%d")
@@ -385,62 +411,88 @@ class HabitlyTelemetryBridge:
                 return candidate
         return os.path.join(get_app_data_dir(), expanded)
 
+    def _load_habitly_session(self) -> dict[str, Any] | None:
+        data = load_shared_session(self.session_file)
+        return data if data else None
+
     def _init_backend(self) -> None:
+        sess = self._load_habitly_session()
+        sess_uid = str(sess.get("uid") or "").strip() if sess else ""
+        if not self.uid and sess_uid:
+            self.uid = sess_uid
+
         resolved = self.resolve_service_account_path(self.service_account_path)
         self._resolved_sa_path = resolved
-        if not self.uid or not resolved or not os.path.exists(resolved):
-            self._backend = "unconfigured"
-            return
-        try:
-            with open(resolved, "r", encoding="utf-8") as f:
-                sa = json.load(f)
-            if not isinstance(sa, dict) or not sa.get("project_id") or not sa.get("private_key"):
-                raise ValueError("Service account JSON missing project_id or private_key")
-            self._sa_data = sa
-            self._project_id = str(sa["project_id"])
-        except Exception as exc:
-            self._last_error = f"Invalid service account file: {exc}"
-            self._backend = "error"
-            logger.warning("Habitly bridge disabled: %s", self._last_error)
-            return
+        if self.uid and resolved and os.path.exists(resolved):
+            try:
+                with open(resolved, "r", encoding="utf-8") as f:
+                    sa = json.load(f)
+                if not isinstance(sa, dict) or not sa.get("project_id") or not sa.get("private_key"):
+                    raise ValueError("Service account JSON missing project_id or private_key")
+                self._sa_data = sa
+                self._project_id = str(sa["project_id"])
+            except Exception as exc:
+                self._last_error = f"Invalid service account file: {exc}"
+                self._backend = "error"
+                logger.warning("Habitly bridge disabled: %s", self._last_error)
+                return
 
-        # Try firebase-admin / google-cloud-firestore first
-        try:
-            import firebase_admin
-            from firebase_admin import credentials, firestore
+            # Try firebase-admin / google-cloud-firestore first
+            try:
+                import firebase_admin
+                from firebase_admin import credentials, firestore
 
-            app_name = f"habitly_telemetry_{id(self)}"
-            cred = credentials.Certificate(resolved)
-            fb_app = firebase_admin.initialize_app(cred, name=app_name)
-            self._firestore_client = firestore.client(app=fb_app)
-            self._firestore_mod = firestore
-            self._backend = "firebase-admin"
+                app_name = f"habitly_telemetry_{id(self)}"
+                cred = credentials.Certificate(resolved)
+                fb_app = firebase_admin.initialize_app(cred, name=app_name)
+                self._firestore_client = firestore.client(app=fb_app)
+                self._firestore_mod = firestore
+                self._backend = "firebase-admin"
+                self._last_error = None
+                logger.info("Habitly telemetry bridge ready (firebase-admin SDK, project=%s).", self._project_id)
+                return
+            except ImportError:
+                pass
+            except Exception as exc:
+                logger.debug("firebase-admin init failed (%s), trying google-cloud-firestore", exc)
+
+            try:
+                from google.cloud import firestore
+
+                self._firestore_client = firestore.Client.from_service_account_json(resolved)
+                self._firestore_mod = firestore
+                self._backend = "google-cloud-firestore"
+                self._last_error = None
+                logger.info("Habitly telemetry bridge ready (google-cloud-firestore, project=%s).", self._project_id)
+                return
+            except ImportError:
+                pass
+            except Exception as exc:
+                logger.debug("google-cloud-firestore init failed (%s), falling back to REST API", exc)
+
+            # Fallback: Firestore REST API via Service Account JWT
+            self._backend = "rest"
             self._last_error = None
-            logger.info("Habitly telemetry bridge ready (firebase-admin SDK, project=%s).", self._project_id)
+            logger.info("Habitly telemetry bridge ready (Firestore REST fallback, project=%s).", self._project_id)
             return
-        except ImportError:
-            pass
-        except Exception as exc:
-            logger.debug("firebase-admin init failed (%s), trying google-cloud-firestore", exc)
 
-        try:
-            from google.cloud import firestore
-
-            self._firestore_client = firestore.Client.from_service_account_json(resolved)
-            self._firestore_mod = firestore
-            self._backend = "google-cloud-firestore"
+        # Priority 2: Reuse Habitly Pro Desktop Google OAuth session (%APPDATA%\HabitlyPro\session.json)
+        if sess and self.uid and sess_uid == self.uid:
+            self._sa_data = None
+            self._project_id = str(sess.get("projectId") or HABITLY_FIREBASE_PROJECT_ID)
+            self._backend = "habitly-google-oauth"
             self._last_error = None
-            logger.info("Habitly telemetry bridge ready (google-cloud-firestore, project=%s).", self._project_id)
+            logger.info(
+                "Habitly telemetry bridge ready (Habitly Pro Google session, uid=%s).",
+                self.uid,
+            )
             return
-        except ImportError:
-            pass
-        except Exception as exc:
-            logger.debug("google-cloud-firestore init failed (%s), falling back to REST API", exc)
 
-        # Fallback: Firestore REST API
-        self._backend = "rest"
-        self._last_error = None
-        logger.info("Habitly telemetry bridge ready (Firestore REST fallback, project=%s).", self._project_id)
+        if self.uid and sess_uid and sess_uid != self.uid:
+            self._last_error = (
+                f"UID mismatch: SmartRPC has {self.uid[:8]}…, Habitly Pro is signed in as {sess_uid[:8]}…"
+            )
+        self._backend = "unconfigured"
 
     def reconfigure(
         self,
@@ -449,11 +501,20 @@ class HabitlyTelemetryBridge:
         flush_interval: float = 30.0,
         sync_poll_interval: float = 30.0,
     ) -> None:
-        new_uid = (uid or "").strip()
+        raw_uid = (uid or "").strip()
         new_path = (service_account_path or "").strip()
         self.flush_interval = max(10.0, float(flush_interval or 30.0))
         self.sync_poll_interval = max(10.0, float(sync_poll_interval or 30.0))
-        if new_uid != self.uid or new_path != self.service_account_path:
+        if not raw_uid:
+            _, sess_uid = has_valid_habitly_session(session_file=self.session_file)
+            new_uid = sess_uid
+        else:
+            new_uid = raw_uid
+        if (
+            new_uid != self.uid
+            or new_path != self.service_account_path
+            or self._backend in {"unconfigured", "error"}
+        ):
             self.stop_sync_listener()
             self.uid = new_uid
             self.service_account_path = new_path
@@ -487,7 +548,7 @@ class HabitlyTelemetryBridge:
                     },
                     merge=True,
                 )
-            elif self._backend == "rest":
+            elif self._backend in {"rest", "habitly-google-oauth"}:
                 doc_name = self._doc_resource_name("users", self.uid, "telemetry", date_str)
                 commit_url = (
                     f"https://firestore.googleapis.com/v1/projects/{self._project_id}"
@@ -531,7 +592,10 @@ class HabitlyTelemetryBridge:
 
     @property
     def is_configured(self) -> bool:
-        return self._backend in {"firebase-admin", "google-cloud-firestore", "rest"} and bool(self.uid)
+        return (
+            self._backend in {"firebase-admin", "google-cloud-firestore", "rest", "habitly-google-oauth"}
+            and bool(self.uid)
+        )
 
     def _load_history(self) -> dict[str, dict[str, Any]]:
         try:
@@ -732,7 +796,7 @@ class HabitlyTelemetryBridge:
         try:
             if self._backend in {"firebase-admin", "google-cloud-firestore"}:
                 self._write_sdk(date_str, gaming_mins, focus_mins, other_mins, app_mins)
-            elif self._backend == "rest":
+            elif self._backend in {"rest", "habitly-google-oauth"}:
                 self._write_rest(date_str, gaming_mins, focus_mins, other_mins, app_mins)
             else:
                 return False
@@ -770,6 +834,7 @@ class HabitlyTelemetryBridge:
         )
         payload: dict[str, Any] = {
             "source": "smart-rpc",
+            "status": "online",
             "updatedAt": fs.SERVER_TIMESTAMP,
         }
         if gaming_mins > 0:
@@ -783,7 +848,25 @@ class HabitlyTelemetryBridge:
         doc_ref.set(payload, merge=True)
 
     # ------------------------------------------------------------------ REST API
+    def _get_user_session_token(self) -> str:
+        now = time.time()
+        if self._access_token and now < (self._token_expiry - 60):
+            return self._access_token
+
+        sess = self._load_habitly_session()
+        if not sess:
+            raise RuntimeError("No active Google session; sign in with Google in SmartRPC or Habitly Pro.")
+
+        id_token = refresh_session_token(sess, session_file=self.session_file)
+        reloaded = self._load_habitly_session() or sess
+        self._access_token = id_token
+        self._token_expiry = float(reloaded.get("expiresAt") or (now + 3600))
+        return id_token
+
     def _get_rest_token(self) -> str:
+        if self._backend == "habitly-google-oauth":
+            return self._get_user_session_token()
+
         now = time.time()
         if self._access_token and now < (self._token_expiry - 60):
             return self._access_token
@@ -853,6 +936,9 @@ class HabitlyTelemetryBridge:
                 return json.loads(text) if text else {}
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 401:
+                self._access_token = None
+                self._token_expiry = 0.0
             if exc.code == 404:
                 return {}
             raise RuntimeError(f"HTTP {exc.code}: {detail[:240]}") from exc
@@ -892,9 +978,12 @@ class HabitlyTelemetryBridge:
                 {
                     "update": {
                         "name": doc_name,
-                        "fields": {"source": {"stringValue": "smart-rpc"}},
+                        "fields": {
+                            "source": {"stringValue": "smart-rpc"},
+                            "status": {"stringValue": "online"},
+                        },
                     },
-                    "updateMask": {"fieldPaths": ["source"]},
+                    "updateMask": {"fieldPaths": ["source", "status"]},
                 },
                 {
                     "transform": {

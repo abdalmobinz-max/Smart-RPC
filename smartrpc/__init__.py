@@ -2,7 +2,7 @@
 
 APP_NAME = "SmartRPC"
 APP_DISPLAY_NAME = "SmartRPC — Discord Presence Manager"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 AUTHOR = "Project Luna"
 APP_ID = "ProjectLuna.SmartRPC.Desktop.1"
 MUTEX_NAME = "Global\\SmartRPC_SingleInstance_Mutex"
